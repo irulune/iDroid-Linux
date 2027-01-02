@@ -281,9 +281,16 @@ final class Keyboard {
         KeyEvent.KEYCODE_NUMPAD_8, KeyEvent.KEYCODE_NUMPAD_9,
     };
 
+    private static volatile boolean allowInternal;
+
+    static void setAllowInternal(boolean on) {
+        allowInternal = on;
+    }
+
     private static boolean isKeyboard(InputDevice d) {
         if (d == null || d.isVirtual() || !d.supportsSource(InputDevice.SOURCE_KEYBOARD)
-                || (Build.VERSION.SDK_INT >= 27 && !d.isEnabled()) || (Build.VERSION.SDK_INT >= 29 && !d.isExternal()))
+                || (Build.VERSION.SDK_INT >= 27 && !d.isEnabled())
+                || (Build.VERSION.SDK_INT >= 29 && !allowInternal && !d.isExternal()))
             return false;
         if (d.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
         // Android also labels remotes, media controls and controller buttons

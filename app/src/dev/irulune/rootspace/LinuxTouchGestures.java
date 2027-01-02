@@ -49,6 +49,7 @@ final class LinuxTouchGestures {
     private enum Mode { IDLE, ONE_FINGER, TWO_FINGER, THREE_PLUS }
 
     private final Sink sink;
+    private final float density;
     private final float tapSlopPx;
     private final float doubleTapSlopPx;
     private final float scrollStepPx;
@@ -56,6 +57,7 @@ final class LinuxTouchGestures {
 
     private boolean trackpad = true;
     private boolean naturalScroll = true;
+    private float pointerSpeed = 1.0f;
     private float screenLeft, screenTop, screenWidth, screenHeight;
 
     private final int[] ptrIds = new int[MAX_POINTERS];
@@ -73,6 +75,7 @@ final class LinuxTouchGestures {
     private float startNormX = 0.5f, startNormY = 0.5f;
     private float lastNormX = 0.5f, lastNormY = 0.5f;
     private float carryX, carryY;
+    private long lastMoveMs = -1L;
 
     private float lastScrollX, lastScrollY;
     private float startMultiX, startMultiY;
@@ -94,6 +97,7 @@ final class LinuxTouchGestures {
     LinuxTouchGestures(float density, int touchSlop, Sink sink) {
         this.sink = sink;
         float d = density > 0f ? density : 1f;
+        this.density = d;
         this.tapSlopPx = Math.max(touchSlop, Math.round(10f * d));
         this.doubleTapSlopPx = Math.max(tapSlopPx * 2f, Math.round(36f * d));
         this.scrollStepPx = Math.max(8f, SCROLL_STEP_DP * d);
@@ -109,6 +113,10 @@ final class LinuxTouchGestures {
 
     void setNaturalScroll(boolean naturalScroll) {
         this.naturalScroll = naturalScroll;
+    }
+
+    void setPointerSpeed(float speed) {
+        this.pointerSpeed = clampFloat(speed, 0.5f, 3.0f);
     }
 
     void setScreenBounds(float left, float top, float width, float height) {
@@ -156,10 +164,15 @@ final class LinuxTouchGestures {
                 return true;
             }
             case MotionEvent.ACTION_MOVE: {
-                int history = e.getHistorySize();
-                for (int h = 0; h < history; h++) {
-                    syncHistoricalPointers(e, h);
-                    processMove(e.getHistoricalEventTime(h) * 1_000_000L, e.getHistoricalEventTime(h));
+                // Only replay intermediate digitizer samples for 2-finger scrolling. For 1-finger
+                // cursor movement, sending only the latest sample cuts socket & X11/Wayland
+                // round-trips by 4-8x and eliminates cursor lag behind the finger.
+                if (mode == Mode.TWO_FINGER) {
+                    int history = e.getHistorySize();
+                    for (int h = 0; h < history; h++) {
+                        syncHistoricalPointers(e, h);
+                        processMove(e.getHistoricalEventTime(h) * 1_000_000L, e.getHistoricalEventTime(h));
+                    }
                 }
                 syncPointers(e);
                 processMove(nanos, timeMs);
@@ -245,6 +258,7 @@ final class LinuxTouchGestures {
         startPrimaryX = lastPrimaryX = x;
         startPrimaryY = lastPrimaryY = y;
         carryX = carryY = 0f;
+        lastMoveMs = timeMs;
         wheelAccumX = wheelAccumY = 0f;
         scrollTravel = 0f;
         totalTravel = 0f;
@@ -338,8 +352,13 @@ final class LinuxTouchGestures {
                     dragging = true;
                     emitPointer(nanos, BUTTON_LEFT, 0, 0f, 0f);
                 }
-                float fx = dx + carryX;
-                float fy = dy + carryY;
+                long dtMs = (lastMoveMs >= 0L && timeMs > lastMoveMs) ? (timeMs - lastMoveMs) : 16L;
+                lastMoveMs = timeMs;
+                float distDp = (float) Math.hypot(dx, dy) / density;
+                float speedDpPerMs = distDp / Math.max(4f, Math.min(dtMs, 100f));
+                float gain = pointerSpeed * (1.25f + Math.min(2.0f, speedDpPerMs * 0.9f));
+                float fx = dx * gain + carryX;
+                float fy = dy * gain + carryY;
                 int ix = (int) fx;
                 int iy = (int) fy;
                 carryX = fx - ix;
@@ -475,6 +494,7 @@ final class LinuxTouchGestures {
         scrollIdA = -1;
         scrollIdB = -1;
         carryX = carryY = 0f;
+        lastMoveMs = -1L;
         wheelAccumX = wheelAccumY = 0f;
         scrollTravel = 0f;
         totalTravel = 0f;

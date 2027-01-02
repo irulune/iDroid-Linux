@@ -27,6 +27,7 @@ final class LinuxGpuConfig {
     private static final String TAG = "RootspaceGpu";
     private static final String PREFS = "linux";
     private static final String KEY_HOST_GPU_PRESENT = "gpu_present";
+    private static final String KEY_VIRGL_3D = "gpu_virgl";
 
     enum Vendor {
         ADRENO("adreno", "Qualcomm Adreno"),
@@ -87,6 +88,22 @@ final class LinuxGpuConfig {
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_HOST_GPU_PRESENT, enabled)
+                .apply();
+    }
+
+    /** Returns true when experimental VirGL (virpipe over /run/rootspace/virgl.sock) is enabled. */
+    static boolean virglEnabled(Context c) {
+        if (c == null) return false;
+        SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_VIRGL_3D, false);
+    }
+
+    /** Persists whether experimental VirGL 3D forwarding is enabled (off by default). */
+    static void setVirglEnabled(Context c, boolean enabled) {
+        if (c == null) return;
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_VIRGL_3D, enabled)
                 .apply();
     }
 
@@ -152,7 +169,12 @@ final class LinuxGpuConfig {
 
     /** Generates the guest shell GPU environment snippet using cached device GPU info. */
     static String sessionEnvSnippet(boolean vulkanZink) {
-        return sessionEnvSnippet(detect(), vulkanZink);
+        return sessionEnvSnippet(detect(), vulkanZink, false);
+    }
+
+    /** Generates the guest shell GPU environment snippet including optional VirGL 3D forwarding. */
+    static String sessionEnvSnippet(boolean vulkanZink, boolean virgl) {
+        return sessionEnvSnippet(detect(), vulkanZink, virgl);
     }
 
     /**
@@ -164,6 +186,10 @@ final class LinuxGpuConfig {
      * with llvmpipe's {@code LP_NUM_THREADS} worker pool.
      */
     static String sessionEnvSnippet(Info info, boolean vulkanZink) {
+        return sessionEnvSnippet(info, vulkanZink, false);
+    }
+
+    static String sessionEnvSnippet(Info info, boolean vulkanZink, boolean virgl) {
         Vendor vendor = info != null ? info.vendor : Vendor.UNKNOWN;
         String renderer = info != null ? info.glRenderer : "";
 
@@ -179,6 +205,25 @@ final class LinuxGpuConfig {
 
         String header = "export ROOTSPACE_GPU_VENDOR=" + shellQuote(vendor.id) + "\n"
                 + "export ROOTSPACE_GPU_RENDERER=" + shellQuote(renderer.isEmpty() ? vendor.label : renderer) + "\n";
+
+        if (virgl) {
+            // Experimental unrooted 3D path (especially for Mali): forward guest GL via Mesa virpipe
+            // to a host-side virgl_test_server running in the Android app UID. Falls back cleanly to
+            // software rendering if the host socket is not present.
+            return header
+                    + "_VIRGL_SOCK=\"${VTEST_SOCKET_NAME:-/run/rootspace/virgl.sock}\"\n"
+                    + "if [ -S \"$_VIRGL_SOCK\" ]; then\n"
+                    + "export VTEST_SOCKET_NAME=\"$_VIRGL_SOCK\"\n"
+                    + "export GALLIUM_DRIVER=virpipe\n"
+                    + "export MESA_GL_VERSION_OVERRIDE=4.3\n"
+                    + "export LIBGL_ALWAYS_SOFTWARE=0\n"
+                    + "export vblank_mode=0\n"
+                    + "export ROOTSPACE_GPU_BACKEND=virgl\n"
+                    + "else\n"
+                    + "echo \"NOTE: VirGL enabled but $_VIRGL_SOCK is missing; falling back to software GL.\"\n"
+                    + software
+                    + "fi\n";
+        }
 
         if (!vulkanZink) {
             return header + software;

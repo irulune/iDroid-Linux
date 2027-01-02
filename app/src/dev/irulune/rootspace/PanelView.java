@@ -380,6 +380,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
         keepMoving();
     };
+    private boolean linuxVsyncActive;
+    private final Choreographer.FrameCallback linuxVsyncTick = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            if (!linuxVsyncActive || !linux) return;
+            boolean alive;
+            PanelLink l;
+            synchronized (lock) {
+                alive = (surfaceReady || externalHolder != null) && panelOn;
+                l = link;
+            }
+            if (!alive) {
+                linuxVsyncActive = false;
+                return;
+            }
+            if (l != null) {
+                Display d = getDisplay();
+                float hz = d != null ? d.getRefreshRate() : 60f;
+                if (hz < 30f || hz > 240f) hz = 60f;
+                l.vsync(frameTimeNanos, Math.round(1_000_000_000.0 / hz));
+            }
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
 
     PanelView(Context context) {
         super(context);
@@ -804,6 +828,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         draw();
         keepMoving();
+        if (linux && !linuxVsyncActive && LinuxDesktop.waylandHost(getContext())) {
+            linuxVsyncActive = true;
+            Choreographer.getInstance().postFrameCallback(linuxVsyncTick);
+        }
     }
 
     @Override
@@ -849,6 +877,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (ticking) {
             ticking = false;
             Choreographer.getInstance().removeFrameCallback(tick);
+        }
+        if (linuxVsyncActive) {
+            linuxVsyncActive = false;
+            Choreographer.getInstance().removeFrameCallback(linuxVsyncTick);
         }
         boolean hasExternal;
         synchronized (drawLock) {

@@ -22,9 +22,12 @@ final class LinuxRuntime {
     static final String PROOT_BIN = "libproot.so";
     static final String PROOT_LOADER = "libprootloader.so";
     static final String BRIDGE_BIN = "liblinuxbridge.so";
+    static final String VIRGL_BIN = "libvirglserver.so";
 
     private static Process displayProc;
     private static Process guestProc;
+    private static Process virglProc;
+    private static String runningSignature;
 
     private LinuxRuntime() { }
 
@@ -33,12 +36,27 @@ final class LinuxRuntime {
                 || (displayProc != null && displayProc.isAlive());
     }
 
+    private static String bootSignature(Context c, LinuxDesktop.Environment env,
+                                        LinuxDesktop.Resolution res) {
+        return LinuxMachines.activeId(c) + "|" + env.id + "|" + res.width + "x" + res.height
+                + "|" + LinuxDesktop.waylandHost(c) + "|" + LinuxDesktop.directDisplayLink(c)
+                + "|" + LinuxDesktop.sysvipc(c) + "|" + LinuxGpuConfig.virglEnabled(c)
+                + "|" + LinuxDesktop.useVulkanZink(c) + "|" + LinuxDesktop.fpsCap(c);
+    }
+
     static synchronized Kernel.State boot(Context c) {
         if (!LinuxInstaller.isInstalled(c)) return Kernel.State.NO_FIRMWARE;
-        if (isRunning()) return Kernel.State.RUNNING;
+        LinuxDesktop.Environment desktopEnv = LinuxDesktop.environment(c);
+        LinuxDesktop.Resolution res = LinuxDesktop.resolution(c);
+        String sig = bootSignature(c, desktopEnv, res);
+        if (isRunning()) {
+            if (sig.equals(runningSignature)) return Kernel.State.RUNNING;
+            Log.i(TAG, "Machine/config changed (" + runningSignature + " -> " + sig + "); restarting runtime");
+            stopAndWait();
+        }
         long startedMs = System.currentTimeMillis();  // the zero of the guest's TIMING: lines
 
-        File home = Device.LINUX_ARCH.home(c);
+        File home = LinuxMachines.activeHome(c);
         File root = new File(home, "root");
         File runDir = new File(home, "run");
         File tmpDir = new File(home, "tmp");
@@ -54,8 +72,6 @@ final class LinuxRuntime {
             return Kernel.State.FAILED;
         }
 
-        LinuxDesktop.Environment desktopEnv = LinuxDesktop.environment(c);
-        LinuxDesktop.Resolution res = LinuxDesktop.resolution(c);
         File panelSock = PanelLink.socketPath(c);
         File fbFile = new File(runDir, "fb0.raw");
         File inputSock = new File(runDir, "input.sock");
@@ -106,6 +122,28 @@ final class LinuxRuntime {
             return Kernel.State.FAILED;
         }
 
+        // Optional host-side VirGL vtest server for unrooted Mali GLES 3D (off by default).
+        if (LinuxGpuConfig.virglEnabled(c)) {
+            File virglExe = new File(libDir, VIRGL_BIN);
+            if (virglExe.exists()) {
+                File virglSock = new File(runDir, "virgl.sock");
+                virglSock.delete();
+                try {
+                    virglProc = new ProcessBuilder(virglExe.getPath(),
+                            "--socket-path", virglSock.getPath(), "--use-gles")
+                            .directory(home)
+                            .redirectErrorStream(true)
+                            .redirectOutput(new File(home, "linux-virgl.log"))
+                            .start();
+                    Log.i(TAG, "Started VirGL server on " + virglSock.getPath());
+                } catch (IOException e) {
+                    Log.w(TAG, "Cannot start " + VIRGL_BIN + "; guest will fall back to software GL", e);
+                }
+            } else {
+                Log.i(TAG, "VirGL enabled but " + virglExe + " is not bundled; guest will fall back to software GL");
+            }
+        }
+
         // Refresh session script with currently selected DE / resolution / GPU setting.
         try {
             LinuxInstaller.configureRootfs(c, root, desktopEnv);
@@ -122,10 +160,12 @@ final class LinuxRuntime {
         File shmDir = new File(tmpDir, "shm");
         shmDir.mkdirs();
 
+        boolean sysvipc = LinuxDesktop.sysvipc(c);
         List<String> cmd = new ArrayList<>();
         cmd.add(prootExe.getPath());
         cmd.add("--kill-on-exit");
         cmd.add("--link2symlink");
+        if (sysvipc) cmd.add("--sysvipc");
         cmd.add("-0");
         cmd.add("-r");
         cmd.add(root.getPath());
@@ -159,6 +199,7 @@ final class LinuxRuntime {
         env.put("TERM", "xterm-256color");
         env.put("ROOTSPACE_T0", Long.toString(startedMs));
         env.put("ROOTSPACE_NATIVE_BOOT", "1");
+        env.put("ROOTSPACE_DISPLAY_HZ", Integer.toString(refreshHz));
         // Android's TMPDIR is the app's cache directory, which the rootfs does not have.
         env.put("TMPDIR", "/tmp");
 
@@ -167,8 +208,10 @@ final class LinuxRuntime {
 
         try {
             guestProc = pb.start();
+            runningSignature = sig;
             watchPower(c.getApplicationContext(), guestProc, pb, power);
-            Log.i(TAG, "Started Arch Linux ARM (" + LinuxDesktop.environment(c).label + ")");
+            Log.i(TAG, "Started Arch Linux ARM (" + desktopEnv.label
+                    + ", sysvipc=" + sysvipc + ")");
             return Kernel.State.RUNNING;
         } catch (IOException e) {
             Log.e(TAG, "Cannot start libproot.so", e);
@@ -222,7 +265,7 @@ final class LinuxRuntime {
     }
 
     static boolean isHibernated(Context c) {
-        return c != null && new File(Device.LINUX_ARCH.home(c), "run/hibernate.flag").isFile();
+        return c != null && new File(LinuxMachines.activeHome(c), "run/hibernate.flag").isFile();
     }
 
     /** Freezes (or thaws) every guest process in RAM (Suspend): the nearest thing to S3 without root. */
@@ -269,7 +312,7 @@ final class LinuxRuntime {
      */
     static synchronized int hibernate(Context c) {
         if (c == null) return 0;
-        File runDir = new File(Device.LINUX_ARCH.home(c), "run");
+        File runDir = new File(LinuxMachines.activeHome(c), "run");
         runDir.mkdirs();
         java.util.LinkedHashSet<String> apps = collectUserApps();
         try {
@@ -323,8 +366,31 @@ final class LinuxRuntime {
         return out;
     }
 
+    private static synchronized void stopAndWait() {
+        Process g = guestProc;
+        Process d = displayProc;
+        Process v = virglProc;
+        stop();
+        awaitExit(g, 1500);
+        awaitExit(d, 500);
+        awaitExit(v, 500);
+    }
+
+    private static void awaitExit(Process p, long timeoutMs) {
+        if (p == null) return;
+        try {
+            if (!p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+                p.waitFor(300, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     static synchronized void stop() {
         suspended = false;
+        runningSignature = null;
         if (guestProc != null) {
             guestProc.destroy();
             guestProc = null;
@@ -332,6 +398,10 @@ final class LinuxRuntime {
         if (displayProc != null) {
             displayProc.destroy();
             displayProc = null;
+        }
+        if (virglProc != null) {
+            virglProc.destroy();
+            virglProc = null;
         }
     }
 
@@ -346,6 +416,7 @@ final class LinuxRuntime {
         return exe.endsWith("/" + DISPLAY_BIN)
                 || exe.endsWith("/" + PROOT_BIN)
                 || exe.endsWith("/" + PROOT_LOADER)
-                || exe.endsWith("/" + BRIDGE_BIN);
+                || exe.endsWith("/" + BRIDGE_BIN)
+                || exe.endsWith("/" + VIRGL_BIN);
     }
 }

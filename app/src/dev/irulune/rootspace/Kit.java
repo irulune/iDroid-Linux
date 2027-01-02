@@ -85,7 +85,13 @@ final class Kit {
         t.setText(s);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         t.setTextColor(color);
-        if (sp >= 20) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        if (sp >= 26) {
+            t.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+            t.setLetterSpacing(-0.025f);
+        } else if (sp >= 18) {
+            t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            t.setLetterSpacing(-0.01f);
+        }
         add(parent, t, topDp);
         return t;
     }

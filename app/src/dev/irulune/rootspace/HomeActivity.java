@@ -44,13 +44,22 @@ import java.nio.file.Files;
  * horizontal Machine card, bottom pill nav + round Settings), and Search (bottom input pill).
  */
 public final class HomeActivity extends Activity {
-    private enum Screen { PICK, USER, CONFIG, HOME, SEARCH }
+    private enum Screen { PICK, USER, CONFIG, HOME, SEARCH, NEW_MACHINE }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private Screen screen;
     private boolean editing, expanded;
     private FrameLayout root;
     private int appliedTheme;
+
+    private int draftPresetIdx;
+    private String draftName = "";
+    private LinuxDesktop.Environment draftEnv = LinuxDesktop.Environment.XFCE;
+    private LinuxDesktop.Resolution draftRes = LinuxDesktop.Resolution.WXGA;
+    private LinuxScale.Scale draftScale = LinuxScale.Scale.S100;
+    private int draftFpsCap;
+    private boolean draftWayland;
+    private boolean launchAfterInstall;
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
@@ -71,6 +80,12 @@ public final class HomeActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (screen != null && root != null) show(screen, false);
+    }
+
+    @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         if (screen != null) out.putString("screen", screen.name());
@@ -84,10 +99,15 @@ public final class HomeActivity extends Activity {
             recreate();
             return;
         }
-        boolean done = LinuxInstaller.isInstalled(this) && getSharedPreferences("setup", MODE_PRIVATE)
-                .getBoolean("done", false);
-        if (done) {
-            if (screen != Screen.SEARCH && !editing) screen = Screen.HOME;
+        boolean setupDone = getSharedPreferences("setup", MODE_PRIVATE).getBoolean("done", false);
+        boolean anyInstalled = LinuxMachines.hasAnyInstalled(this);
+        if (anyInstalled && setupDone) {
+            LinuxMachines.syncActiveFromPrefs(this);
+            if (LinuxInstaller.isRunning()) {
+                screen = Screen.PICK;
+            } else if (screen != Screen.SEARCH && screen != Screen.NEW_MACHINE && !editing) {
+                screen = Screen.HOME;
+            }
         } else if (!LinuxInstaller.isInstalled(this)) {
             screen = Screen.PICK;
         } else if (screen != Screen.CONFIG) {
@@ -105,7 +125,9 @@ public final class HomeActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (editing || screen == Screen.SEARCH) {
+        if (editing || screen == Screen.SEARCH || screen == Screen.NEW_MACHINE
+                || (screen == Screen.PICK && getSharedPreferences("setup", MODE_PRIVATE).getBoolean("done", false)
+                    && LinuxMachines.hasAnyInstalled(this))) {
             editing = false;
             show(Screen.HOME, false);
         } else {
@@ -145,10 +167,19 @@ public final class HomeActivity extends Activity {
         int bg = ThemePrefs.bg(this);
         getWindow().getDecorView().setBackgroundColor(bg);
 
+        boolean wide = getResources().getConfiguration().screenWidthDp >= 600;
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(bg);
+
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(20), dp(14), dp(20), dp(16));
+        int sidePad = dp(wide ? 32 : 20);
+        page.setPadding(sidePad, dp(wide ? 24 : 14), sidePad, dp(wide ? 20 : 16));
         page.setBackgroundColor(bg);
+        FrameLayout.LayoutParams shellLp = new FrameLayout.LayoutParams(
+                wide ? Math.min(getResources().getDisplayMetrics().widthPixels, dp(720)) : -1,
+                -1, Gravity.CENTER_HORIZONTAL);
+        shell.addView(page, shellLp);
 
         if (s == Screen.USER || (s == Screen.CONFIG && !editing)) {
             steps(page, s == Screen.USER ? 1 : 2);
@@ -169,20 +200,21 @@ public final class HomeActivity extends Activity {
             case PICK: pick(body, foot); break;
             case USER: user(body, foot); break;
             case CONFIG: config(body, foot); break;
+            case NEW_MACHINE: newMachine(body, foot); break;
             default: home(body, foot, s == Screen.SEARCH);
         }
 
         View old = moved ? root.getChildAt(root.getChildCount() - 1) : null;
         if (old == null) {
             root.removeAllViews();
-            root.addView(page);
+            root.addView(shell);
         } else {
-            page.setAlpha(0f);
-            page.setTranslationX(dp(44));
-            root.addView(page);
-            old.animate().alpha(0f).translationX(-dp(44)).setDuration(220)
+            shell.setAlpha(0f);
+            shell.setTranslationX(dp(36));
+            root.addView(shell);
+            old.animate().alpha(0f).translationX(-dp(36)).setDuration(190)
                     .withEndAction(() -> root.removeView(old)).start();
-            page.animate().alpha(1f).translationX(0f).setDuration(220).start();
+            shell.animate().alpha(1f).translationX(0f).setDuration(190).start();
         }
     }
 
@@ -324,7 +356,19 @@ public final class HomeActivity extends Activity {
                     main.postDelayed(this, 500);
                 } else {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    show(LinuxInstaller.isInstalled(HomeActivity.this) ? Screen.USER : Screen.PICK);
+                    boolean installed = LinuxInstaller.isInstalled(HomeActivity.this);
+                    boolean launch = launchAfterInstall;
+                    launchAfterInstall = false;
+                    boolean setupDone = getSharedPreferences("setup", MODE_PRIVATE).getBoolean("done", false);
+                    if (installed && launch) {
+                        Distro.ARCH.remember(HomeActivity.this);
+                        startActivity(new Intent(HomeActivity.this, MainActivity.class));
+                        show(Screen.HOME, false);
+                    } else if (installed) {
+                        show(setupDone ? Screen.HOME : Screen.USER, true);
+                    } else {
+                        show(Screen.PICK);
+                    }
                 }
             }
         }, 500);
@@ -568,6 +612,7 @@ public final class HomeActivity extends Activity {
         doneBtn.setPadding(dp(20), dp(8), dp(20), dp(8));
         Kit.press(doneBtn, ThemePrefs.accent(this), 16, v -> {
             editing = false;
+            LinuxMachines.syncActiveFromPrefs(this);
             Setup.markDone(this);
             show(Screen.HOME, true);
         });
@@ -594,6 +639,179 @@ public final class HomeActivity extends Activity {
         return s.isEmpty() ? "Arch Machine" : s;
     }
 
+    private void openNewMachine() {
+        applyPreset(LinuxMachines.PRESETS[0], 0);
+        show(Screen.NEW_MACHINE);
+    }
+
+    private void applyPreset(LinuxMachines.Preset p, int index) {
+        draftPresetIdx = index;
+        draftName = p.defaultName;
+        draftEnv = p.env;
+        draftRes = p.res;
+        draftScale = p.scale;
+        draftFpsCap = p.fpsCap;
+        draftWayland = p.waylandHost;
+    }
+
+    private void newMachineChoice(LinearLayout card, String label, String value, String[] options,
+                                  boolean showDivider, java.util.function.IntConsumer picked) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(50));
+        row.setPadding(dp(16), dp(8), dp(16), dp(8));
+        Kit.press(row, Color.TRANSPARENT, 0, v -> Dialogs.builder(this).setTitle(label)
+                .setItems(options, (d, i) -> {
+                    picked.accept(i);
+                    show(Screen.NEW_MACHINE);
+                }).show());
+        row.addView(Kit.label(this, label, 14.5f, ThemePrefs.textPrimary(this), false),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(Kit.label(this, value, 13.5f, ThemePrefs.textSecondary(this), false));
+        card.addView(row);
+        if (showDivider) {
+            View div = new View(this);
+            div.setBackgroundColor(ThemePrefs.line(this));
+            card.addView(div, new LinearLayout.LayoutParams(-1, 1));
+        }
+    }
+
+    private void newMachine(LinearLayout body, LinearLayout foot) {
+        int text = ThemePrefs.textPrimary(this);
+        int soft = ThemePrefs.textSecondary(this);
+        int accent = ThemePrefs.accent(this);
+        int cardBg = ThemePrefs.card(this);
+        int line = ThemePrefs.line(this);
+
+        Kit.text(body, "New Machine", 28, text, 6);
+        Kit.text(body, "Each machine installs its own separate Arch Linux ARM system.", 13.5f, soft, 2);
+
+        for (int i = 0; i < LinuxMachines.PRESETS.length; i++) {
+            final int idx = i;
+            final LinuxMachines.Preset p = LinuxMachines.PRESETS[i];
+            boolean selected = (draftPresetIdx == i);
+            LinearLayout pCard = new LinearLayout(this);
+            pCard.setGravity(Gravity.CENTER_VERTICAL);
+            pCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+            Kit.press(pCard, cardBg, 16, selected ? accent : line, v -> {
+                applyPreset(p, idx);
+                show(Screen.NEW_MACHINE);
+            });
+            LinearLayout pText = new LinearLayout(this);
+            pText.setOrientation(LinearLayout.VERTICAL);
+            pText.addView(Kit.label(this, p.title, 15, text, true));
+            pText.addView(Kit.label(this, p.subtitle, 12.5f, soft, false));
+            pCard.addView(pText, new LinearLayout.LayoutParams(0, -2, 1));
+            if (selected) {
+                pCard.addView(Kit.icon(this, R.drawable.ic_ui_check_circle, 18, accent));
+            }
+            Kit.add(body, pCard, i == 0 ? 14 : 8);
+        }
+
+        EditText nameField = field(body, "Machine name", InputType.TYPE_CLASS_TEXT, draftName);
+        nameField.addTextChangedListener(watch(s -> draftName = s));
+
+        LinearLayout opts = new LinearLayout(this);
+        opts.setOrientation(LinearLayout.VERTICAL);
+        opts.setBackground(Kit.shape(this, cardBg, 18, line));
+        opts.setClipToOutline(true);
+        Kit.add(body, opts, 12);
+
+        LinuxDesktop.Environment[] envs = {
+                LinuxDesktop.Environment.XFCE,
+                LinuxDesktop.Environment.KDE,
+                LinuxDesktop.Environment.SWAY
+        };
+        String[] envLabels = new String[envs.length];
+        for (int i = 0; i < envs.length; i++) envLabels[i] = envs[i].label;
+        newMachineChoice(opts, "Desktop", draftEnv.label, envLabels, true, i -> {
+            draftPresetIdx = -1;
+            draftEnv = envs[i];
+        });
+
+        LinuxDesktop.Resolution[] allRes = LinuxDesktop.Resolution.values();
+        String[] resLabels = new String[allRes.length];
+        for (int i = 0; i < allRes.length; i++) resLabels[i] = allRes[i].label;
+        newMachineChoice(opts, "Resolution", draftRes.label, resLabels, true, i -> {
+            draftPresetIdx = -1;
+            draftRes = allRes[i];
+        });
+
+        LinuxScale.Scale[] scales = LinuxScale.Scale.values();
+        String[] scaleLabels = new String[scales.length];
+        for (int i = 0; i < scales.length; i++) scaleLabels[i] = scales[i].label;
+        newMachineChoice(opts, "Scale", draftScale.label, scaleLabels, true, i -> {
+            draftPresetIdx = -1;
+            draftScale = scales[i];
+        });
+
+        int[] caps = {0, 30, 45};
+        newMachineChoice(opts, "FPS cap", draftFpsCap == 0 ? "None" : draftFpsCap + " FPS",
+                new String[] {"None", "30 FPS", "45 FPS"}, true, i -> {
+                    draftPresetIdx = -1;
+                    draftFpsCap = caps[i];
+                });
+
+        LinearLayout wlRow = new LinearLayout(this);
+        wlRow.setGravity(Gravity.CENTER_VERTICAL);
+        wlRow.setMinimumHeight(dp(54));
+        wlRow.setPadding(dp(16), dp(8), dp(12), dp(8));
+        LinearLayout wlText = new LinearLayout(this);
+        wlText.setOrientation(LinearLayout.VERTICAL);
+        wlText.addView(Kit.label(this, "Wayland host (experimental)", 14.5f, text, false));
+        wlText.addView(Kit.label(this, "Atomic frames + Android vsync (Xfce/Sway)", 11.5f, soft, false));
+        wlRow.addView(wlText, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch wlSwitch = new Switch(this);
+        wlSwitch.setChecked(draftWayland);
+        wlSwitch.setOnCheckedChangeListener((v, on) -> {
+            draftPresetIdx = -1;
+            draftWayland = on;
+        });
+        wlRow.addView(wlSwitch);
+        wlRow.setOnClickListener(v -> wlSwitch.toggle());
+        opts.addView(wlRow);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView cancelBtn = Kit.label(this, "Cancel", 14, soft, true);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setMinHeight(dp(46));
+        cancelBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        Kit.press(cancelBtn, Color.TRANSPARENT, 14, v -> show(Screen.HOME));
+        bar.addView(cancelBtn);
+
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+
+        TextView createBtn = Kit.label(this, "Create", 14, text, true);
+        createBtn.setGravity(Gravity.CENTER);
+        createBtn.setMinHeight(dp(46));
+        createBtn.setPadding(dp(16), dp(8), dp(16), dp(8));
+        Kit.press(createBtn, cardBg, 14, line, v -> {
+            LinuxMachines.create(this, draftName, draftEnv, draftRes, draftScale, draftFpsCap, draftWayland);
+            show(Screen.HOME, true);
+        });
+        bar.addView(createBtn);
+
+        TextView launchBtn = Kit.label(this, "Install & Start", 14, ThemePrefs.onAccent(this), true);
+        launchBtn.setGravity(Gravity.CENTER);
+        launchBtn.setMinHeight(dp(46));
+        launchBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-2, -2);
+        llp.leftMargin = dp(8);
+        Kit.press(launchBtn, accent, 14, v -> {
+            LinuxMachines.create(this, draftName, draftEnv, draftRes, draftScale, draftFpsCap, draftWayland);
+            launchAfterInstall = true;
+            expanded = true;
+            LinuxInstaller.startDownloadAndInstall(this);
+            show(Screen.PICK, true);
+            poll();
+        });
+        bar.addView(launchBtn, llp);
+
+        Kit.add(foot, bar, 0);
+    }
+
     // ---- home and search ----
 
     private void home(LinearLayout body, LinearLayout foot, boolean search) {
@@ -603,7 +821,67 @@ public final class HomeActivity extends Activity {
         int line = ThemePrefs.line(this);
         String user = linux().getString("user", "");
 
-        Kit.text(body, search ? "Search" : "Hi, " + (user.isEmpty() ? "root" : user), 30, text, 14);
+        boolean wideHome = getResources().getConfiguration().screenWidthDp >= 600;
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView greeting = Kit.label(this, search ? "Search" : "Hi, " + (user.isEmpty() ? "root" : user),
+                wideHome ? 36 : 32, text, true);
+        greeting.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        greeting.setLetterSpacing(-0.025f);
+        header.addView(greeting, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!search) {
+            LinearLayout newBtn = new LinearLayout(this);
+            newBtn.setGravity(Gravity.CENTER);
+            newBtn.setMinimumHeight(dp(40));
+            newBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+            newBtn.addView(Kit.label(this, "+ New", 13.5f, ThemePrefs.onAccent(this), true));
+            Kit.press(newBtn, accent, 99, v -> openNewMachine());
+            header.addView(newBtn);
+        }
+        Kit.add(body, header, 10);
+
+        // Quiet single-row hardware readout: Wi-Fi, Volume, and A: storage state.
+        if (!search) {
+            android.widget.HorizontalScrollView stripScroll = new android.widget.HorizontalScrollView(this);
+            stripScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout strip = new LinearLayout(this);
+            strip.setGravity(Gravity.CENTER_VERTICAL);
+            int soft = ThemePrefs.textSecondary(this);
+
+            LinuxWifi.Snapshot wf = LinuxWifi.snapshot(this);
+            String wfLabel = !wf.enabled ? "Off" : (wf.connected ? wf.ssid : "No Wi-Fi");
+            strip.addView(statusChip(R.drawable.nav_wifi, wfLabel, soft,
+                    v -> LinuxWifi.openWifiSettings(this)));
+
+            int volPct = LinuxVolume.getPercent(this);
+            boolean muted = LinuxVolume.isMuted(this);
+            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(-2, -2);
+            vlp.leftMargin = dp(8);
+            strip.addView(statusChip(muted ? R.drawable.ic_ui_volume_off : R.drawable.ic_ui_volume,
+                    muted ? "Muted" : volPct + "%", soft,
+                    v -> { LinuxVolume.toggleMute(this); show(Screen.HOME, false); }), vlp);
+
+            boolean sharedA = AndroidStorageMount.isUsingSharedStorage(this);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-2, -2);
+            alp.leftMargin = dp(8);
+            strip.addView(statusChip(R.drawable.ic_ui_home_device,
+                    sharedA ? "A: Shared" : "A: Grant access",
+                    sharedA ? soft : accent,
+                    v -> {
+                        if (!sharedA) {
+                            try {
+                                startActivity(AndroidStorageMount.requestAccessIntent(this));
+                            } catch (android.content.ActivityNotFoundException ignored) { }
+                        } else {
+                            android.widget.Toast.makeText(this,
+                                    "A: -> " + AndroidStorageMount.currentBindPath(this),
+                                    android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    }), alp);
+            stripScroll.addView(strip);
+            Kit.add(body, stripScroll, 8);
+        }
+
         if (Setup.phantom(this) == Setup.Phantom.ON && !search) {
             Kit.button(body, "Android may stop your desktop. Fix this", false, 12,
                     v -> startActivity(new Intent(this, SetupActivity.class)));
@@ -665,83 +943,169 @@ public final class HomeActivity extends Activity {
         return btn;
     }
 
+    private View statusChip(int iconRes, String label, int tint, View.OnClickListener click) {
+        LinearLayout chip = new LinearLayout(this);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setPadding(dp(10), dp(6), dp(12), dp(6));
+        chip.addView(Kit.icon(this, iconRes, 14, tint));
+        TextView tv = Kit.label(this, label, 12f, tint, false);
+        tv.setSingleLine(true);
+        tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tv.setMaxWidth(dp(120));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
+        tlp.leftMargin = dp(6);
+        chip.addView(tv, tlp);
+        Kit.press(chip, ThemePrefs.card(this), 99, ThemePrefs.line(this), click);
+        return chip;
+    }
+
+    private void showMachineActions(LinuxMachines.Machine m, boolean canDelete) {
+        String[] items = canDelete ? new String[] {"Duplicate", "Delete"} : new String[] {"Duplicate"};
+        Dialogs.builder(this)
+                .setTitle(m.name)
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        LinuxMachines.duplicate(this, m);
+                        show(Screen.HOME, false);
+                    } else if (canDelete) {
+                        LinuxMachines.delete(this, m.id);
+                        show(Screen.HOME, false);
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
     private void machine(LinearLayout list, String query) {
         list.removeAllViews();
-        LinuxDesktop.Environment env = LinuxDesktop.environment(this);
-        String haystack = (machineName() + " arch linux " + env.label).toLowerCase(java.util.Locale.ROOT);
-        if (!haystack.contains(query.toLowerCase(java.util.Locale.ROOT))) {
-            Kit.text(list, "No machine matches. Try its name, \"arch\" or the desktop.", 14,
-                    ThemePrefs.textSecondary(this), 16);
-            return;
+        java.util.List<LinuxMachines.Machine> all = LinuxMachines.list(this);
+        String active = LinuxMachines.activeId(this);
+        String q = query.toLowerCase(java.util.Locale.ROOT);
+        int shown = 0;
+
+        for (LinuxMachines.Machine m : all) {
+            LinuxDesktop.Environment env = m.env();
+            LinuxDesktop.Resolution res = m.res();
+            String resStr = res.width + "\u00D7" + res.height;
+            String haystack = (m.name + " arch linux " + env.label + " " + resStr
+                    + (m.waylandHost ? " wayland" : "")).toLowerCase(java.util.Locale.ROOT);
+            if (!haystack.contains(q)) continue;
+            shown++;
+
+            boolean isActive = m.id.equals(active);
+            boolean installed = LinuxInstaller.isInstalled(this, m);
+            boolean installing = LinuxInstaller.isInstalling(m.id);
+            Bitmap frame = installed ? lastFrame(m) : null;
+            LinearLayout card = new LinearLayout(this);
+            card.setPadding(dp(14), dp(14), dp(14), dp(14));
+            card.setBackground(Kit.shape(this, ThemePrefs.card(this), 22,
+                    isActive ? ThemePrefs.accent(this) : ThemePrefs.line(this), isActive ? 1.5f : 1f));
+            Kit.add(list, card, 12);
+
+            LinearLayout left = new LinearLayout(this);
+            left.setOrientation(LinearLayout.VERTICAL);
+            left.setGravity(Gravity.CENTER_VERTICAL);
+            card.addView(left, new LinearLayout.LayoutParams(0, -2, 1));
+
+            Kit.text(left, m.name, 18, ThemePrefs.textPrimary(this), 0);
+            String meta = (installed ? "" : (installing ? "Installing\u2026 \u00B7 " : "Not installed \u00B7 "))
+                    + "Arch \u00B7 " + env.label + " \u00B7 " + resStr
+                    + (m.waylandHost ? " \u00B7 Wayland" : "");
+            Kit.text(left, meta, 12f, ThemePrefs.textSecondary(this), 2);
+
+            LinearLayout startBtn = new LinearLayout(this);
+            startBtn.setGravity(Gravity.CENTER);
+            startBtn.setMinimumHeight(dp(40));
+            startBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+            startBtn.addView(Kit.icon(this,
+                    installed ? R.drawable.ic_ui_nav_play : R.drawable.ic_ui_download,
+                    13, ThemePrefs.onAccent(this)));
+            String startLabel = installing ? "Installing\u2026" : (installed ? "Start" : "Install & Start");
+            TextView sText = Kit.label(this, startLabel, 14, ThemePrefs.onAccent(this), true);
+            LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(-2, -2);
+            stlp.leftMargin = dp(6);
+            startBtn.addView(sText, stlp);
+            Kit.press(startBtn, ThemePrefs.accent(this), 14, v -> {
+                LinuxMachines.activate(this, m);
+                if (LinuxInstaller.isInstalled(this, m)) {
+                    Distro.ARCH.remember(this);
+                    startActivity(new Intent(this, MainActivity.class));
+                } else {
+                    launchAfterInstall = true;
+                    expanded = true;
+                    if (!LinuxInstaller.isRunning()) LinuxInstaller.startDownloadAndInstall(this);
+                    show(Screen.PICK, true);
+                    poll();
+                }
+            });
+            Kit.add(left, startBtn, 12);
+
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            TextView cfgBtn = Kit.label(this, "Config", 13.5f, ThemePrefs.textPrimary(this), true);
+            cfgBtn.setGravity(Gravity.CENTER);
+            cfgBtn.setMinimumHeight(dp(38));
+            cfgBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+            Kit.press(cfgBtn, ThemePrefs.bg(this), 12, ThemePrefs.line(this), v -> {
+                LinuxMachines.activate(this, m);
+                editing = true;
+                show(Screen.CONFIG);
+            });
+            actions.addView(cfgBtn, new LinearLayout.LayoutParams(0, -2, 1));
+
+            TextView moreBtn = Kit.label(this, "\u22EE", 16, ThemePrefs.textSecondary(this), true);
+            moreBtn.setGravity(Gravity.CENTER);
+            moreBtn.setContentDescription("More actions for " + m.name);
+            moreBtn.setMinimumHeight(dp(38));
+            moreBtn.setMinWidth(dp(40));
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(40), -2);
+            mlp.leftMargin = dp(6);
+            Kit.press(moreBtn, ThemePrefs.bg(this), 12, ThemePrefs.line(this),
+                    v -> showMachineActions(m, all.size() > 1));
+            actions.addView(moreBtn, mlp);
+            Kit.add(left, actions, 8);
+
+            FrameLayout preview = new FrameLayout(this);
+            preview.setBackground(Kit.shape(this, ThemePrefs.bg(this), 14, ThemePrefs.line(this)));
+            preview.setClipToOutline(true);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -1, 1);
+            p.leftMargin = dp(12);
+            card.addView(preview, p);
+
+            if (frame != null) {
+                ImageView image = new ImageView(this);
+                image.setImageBitmap(frame);
+                image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                image.setContentDescription("The desktop as last seen");
+                preview.addView(image, new FrameLayout.LayoutParams(-1, -1));
+            } else {
+                preview.addView(Kit.mark(this, "Arch", 52, isActive ? ThemePrefs.accent(this) : ThemePrefs.textSecondary(this)),
+                        new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER));
+            }
         }
 
-        // Horizontal Machine Card straight from the sketch: left (name + Start + Config), right (preview).
-        LinearLayout card = new LinearLayout(this);
-        card.setPadding(dp(14), dp(14), dp(14), dp(14));
-        card.setBackground(Kit.shape(this, ThemePrefs.card(this), 22, ThemePrefs.line(this)));
-        Kit.add(list, card, 12);
-
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-        left.setGravity(Gravity.CENTER_VERTICAL);
-        card.addView(left, new LinearLayout.LayoutParams(0, -2, 1));
-
-        Kit.text(left, machineName(), 18, ThemePrefs.textPrimary(this), 0);
-        Kit.text(left, "Arch \u00B7 " + env.label, 12.5f, ThemePrefs.textSecondary(this), 2);
-
-        LinearLayout startBtn = new LinearLayout(this);
-        startBtn.setGravity(Gravity.CENTER);
-        startBtn.setMinimumHeight(dp(40));
-        startBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
-        startBtn.addView(Kit.icon(this, R.drawable.ic_ui_nav_play, 13, ThemePrefs.onAccent(this)));
-        TextView sText = Kit.label(this, "Start", 14, ThemePrefs.onAccent(this), true);
-        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(-2, -2);
-        stlp.leftMargin = dp(6);
-        startBtn.addView(sText, stlp);
-        Kit.press(startBtn, ThemePrefs.accent(this), 14, v -> {
-            Distro.ARCH.remember(this);
-            startActivity(new Intent(this, MainActivity.class));
-        });
-        Kit.add(left, startBtn, 12);
-
-        Kit.button(left, "Config", false, 8, v -> {
-            editing = true;
-            show(Screen.CONFIG);
-        }).setMinimumHeight(dp(40));
-
-        FrameLayout preview = new FrameLayout(this);
-        preview.setBackground(Kit.shape(this, ThemePrefs.bg(this), 14, ThemePrefs.line(this)));
-        preview.setClipToOutline(true);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -1, 1);
-        p.leftMargin = dp(12);
-        card.addView(preview, p);
-
-        Bitmap frame = lastFrame();
-        if (frame != null) {
-            ImageView image = new ImageView(this);
-            image.setImageBitmap(frame);
-            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            image.setContentDescription("The desktop as last seen");
-            preview.addView(image, new FrameLayout.LayoutParams(-1, -1));
-        } else {
-            preview.addView(Kit.mark(this, "Arch", 52, ThemePrefs.accent(this)),
-                    new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER));
+        if (shown == 0) {
+            Kit.text(list, "No machine matches. Try its name, \"arch\" or the desktop.", 14,
+                    ThemePrefs.textSecondary(this), 16);
         }
     }
 
-    /** A quarter-size copy of the last framebuffer (rootspace_linux_proto.h), or null. */
-    private Bitmap lastFrame() {
-        File fb = new File(Device.LINUX_ARCH.home(this), "run/fb0.raw");
+    /** A quarter-size copy of the machine's last framebuffer (rootspace_linux_proto.h v1/v2), or null. */
+    private Bitmap lastFrame(LinuxMachines.Machine machine) {
+        File fb = new File(LinuxMachines.home(this, machine), "run/fb0.raw");
         try (FileInputStream in = new FileInputStream(fb)) {
             ByteBuffer m = in.getChannel().map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, fb.length())
                     .order(ByteOrder.LITTLE_ENDIAN);
+            if (fb.length() < 64) return null;
+            int version = m.getInt(4);
+            int hdrSize = version >= 2 ? 256 : 64;
             int w = m.getInt(8), h = m.getInt(12);
             if (m.getInt(0) != 0x42464C49 || w < 4 || h < 4 || w > 4096 || h > 4096
-                    || fb.length() < 64 + 4L * w * h) return null;
+                    || fb.length() < hdrSize + 4L * w * h) return null;
             int[] out = new int[(w / 4) * (h / 4)];
             for (int y = 0; y < h / 4; y++) {
                 for (int x = 0; x < w / 4; x++) {
-                    int v = m.getInt(64 + 4 * (y * 4 * w + x * 4));
+                    int v = m.getInt(hdrSize + 4 * (y * 4 * w + x * 4));
                     out[y * (w / 4) + x] = 0xFF000000 | (v & 0xFF) << 16 | (v & 0xFF00) | (v >> 16 & 0xFF);
                 }
             }

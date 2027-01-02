@@ -64,6 +64,12 @@ final class LinuxControls extends FrameLayout {
         addKey(keys, "PgUp", "Page up", 0x4B);
         addKey(keys, "PgDn", "Page down", 0x4E);
         addKey(keys, "Del", "Delete", 0x4C);
+        if (LinuxDesktop.environment(c) == LinuxDesktop.Environment.SWAY) {
+            key(keys, "Term", "Open terminal (Super+Return)")
+                    .setOnClickListener(v -> tapCombo(MODIFIERS[2], 0x28));
+            key(keys, "Apps", "Open launcher (Super+D)")
+                    .setOnClickListener(v -> tapCombo(MODIFIERS[2], 0x07));
+        }
         key(keys, "Settings", "Settings").setOnClickListener(v -> c.startActivity(
                 new Intent(c, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
 
@@ -105,6 +111,8 @@ final class LinuxControls extends FrameLayout {
         menu.setVisibility(GONE);
         item(R.drawable.ic_ui_power, "Power", v -> power());
         item(R.drawable.ic_ui_keyboard, "Keyboard", v -> setOpen(true));
+        item(R.drawable.ic_ui_volume, "Volume", v -> showVolumeDialog());
+        item(R.drawable.nav_wifi, "Wi-Fi", v -> showWifiDialog());
         item(R.drawable.ic_ui_rotate_ccw, "Reset input", v -> {
             for (int i = 0; i < 3; i++) setModifier(i, false);
             PanelLink link = linkProvider.get();
@@ -113,7 +121,9 @@ final class LinuxControls extends FrameLayout {
         item(R.drawable.ic_ui_info, "Device info", v -> Dialogs.builder(c).setTitle("Device info")
                 .setMessage(Build.MANUFACTURER + " " + Build.MODEL + "\nAndroid " + Build.VERSION.RELEASE
                         + "\nArch Linux ARM, " + LinuxDesktop.environment(c).label
-                        + "\n" + LinuxDesktop.resolution(c).width + " \u00D7 " + LinuxDesktop.resolution(c).height)
+                        + "\n" + LinuxDesktop.resolution(c).width + " \u00D7 " + LinuxDesktop.resolution(c).height
+                        + "\nA: " + AndroidStorageMount.currentBindPath(c)
+                        + (AndroidStorageMount.isUsingSharedStorage(c) ? " (shared)" : " (app data only)"))
                 .setPositiveButton(android.R.string.ok, null).show());
         item(R.drawable.ic_ui_moon, "Sleep", v -> sleep());
         LayoutParams mp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
@@ -153,11 +163,112 @@ final class LinuxControls extends FrameLayout {
         if (open) {
             menu.setVisibility(VISIBLE);
             menu.setAlpha(0);
-            menu.setTranslationX(dp(32));
-            menu.animate().alpha(1).translationX(0).setDuration(180).withEndAction(null).start();
+            menu.setTranslationX(dp(24));
+            menu.animate().alpha(1).translationX(0).setDuration(160).withEndAction(null).start();
         } else {
-            menu.setVisibility(GONE);
+            menu.animate().alpha(0).translationX(dp(16)).setDuration(120)
+                    .withEndAction(() -> menu.setVisibility(GONE)).start();
         }
+    }
+
+    private void showVolumeDialog() {
+        Context c = getContext();
+        int pad = dp(20);
+        LinearLayout box = new LinearLayout(c);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, dp(12), pad, dp(8));
+
+        LinearLayout row = new LinearLayout(c);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        android.widget.ImageView icon = new android.widget.ImageView(c);
+        icon.setColorFilter(ThemePrefs.textPrimary(c));
+        android.widget.TextView pct = new android.widget.TextView(c);
+        pct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        pct.setTypeface(android.graphics.Typeface.MONOSPACE);
+        pct.setTextColor(ThemePrefs.textPrimary(c));
+        pct.setMinWidth(dp(48));
+        pct.setGravity(Gravity.END);
+
+        android.widget.SeekBar bar = new android.widget.SeekBar(c);
+        bar.setMax(100);
+        int curPct = LinuxVolume.getPercent(c);
+        boolean curMuted = LinuxVolume.isMuted(c);
+        bar.setProgress(curMuted ? 0 : curPct);
+        icon.setImageResource(curMuted ? R.drawable.ic_ui_volume_off : R.drawable.ic_ui_volume);
+        pct.setText(curMuted ? "Mute" : curPct + "%");
+
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int progress, boolean fromUser) {
+                if (fromUser) LinuxVolume.setPercent(c, progress);
+                icon.setImageResource(progress == 0 ? R.drawable.ic_ui_volume_off : R.drawable.ic_ui_volume);
+                pct.setText(progress == 0 ? "Mute" : progress + "%");
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) { }
+        });
+
+        row.addView(icon, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+        blp.leftMargin = dp(8);
+        blp.rightMargin = dp(8);
+        row.addView(bar, blp);
+        row.addView(pct);
+        box.addView(row);
+
+        LinuxVolume.setListener((p, m) -> {
+            bar.setProgress(m ? 0 : p);
+            icon.setImageResource(m ? R.drawable.ic_ui_volume_off : R.drawable.ic_ui_volume);
+            pct.setText(m ? "Mute" : p + "%");
+        });
+
+        android.app.Dialog dialog = Dialogs.builder(c)
+                .setTitle("Volume")
+                .setView(box)
+                .setNeutralButton(curMuted ? "Unmute" : "Mute", (d, w) -> LinuxVolume.toggleMute(c))
+                .setPositiveButton(android.R.string.ok, null)
+                .create();
+        dialog.setOnDismissListener(d -> LinuxVolume.setListener(null));
+        dialog.show();
+    }
+
+    private void showWifiDialog() {
+        Context c = getContext();
+        LinuxWifi.triggerScan(c);
+        LinuxWifi.Snapshot snap = LinuxWifi.snapshot(c);
+        StringBuilder msg = new StringBuilder();
+        if (!snap.enabled) {
+            msg.append("Wi-Fi is turned off on Android.\n");
+        } else if (snap.connected) {
+            msg.append("Connected: ").append(snap.ssid).append("\n");
+            if (!snap.security.isEmpty()) msg.append("Security: ").append(snap.security);
+            String band = LinuxWifi.bandLabel(snap.frequencyMhz);
+            if (!band.isEmpty()) msg.append("  \u00B7  ").append(band);
+            msg.append("\n");
+            if (snap.linkSpeedMbps > 0) msg.append("Link: ").append(snap.linkSpeedMbps).append(" Mbps");
+            msg.append("  \u00B7  ").append(snap.rssi).append(" dBm (").append(snap.bars).append("/4)\n");
+            if (!snap.ipAddress.isEmpty()) msg.append("IP: ").append(snap.ipAddress).append("\n");
+        } else {
+            msg.append("Wi-Fi enabled, not connected.\n");
+        }
+        if (!snap.nearby.isEmpty()) {
+            msg.append("\nNearby networks:\n");
+            int show = Math.min(8, snap.nearby.size());
+            for (int i = 0; i < show; i++) {
+                LinuxWifi.NetworkEntry n = snap.nearby.get(i);
+                msg.append(n.connected ? "\u25CF " : "\u25CB ")
+                        .append(n.ssid).append("  (").append(n.bars).append("/4, ")
+                        .append(n.security).append(")\n");
+            }
+        } else if (!snap.hasLocationPermission) {
+            msg.append("\nGrant Location permission in Android to see SSID names and nearby scans.\n");
+        }
+        msg.append("\nUnrooted Android owns the Wi-Fi radio. Inside Linux, run rootspace-wifi.");
+        Dialogs.builder(c)
+                .setTitle("Wi-Fi")
+                .setMessage(msg.toString())
+                .setNeutralButton("Android Wi-Fi", (d, w) -> LinuxWifi.openWifiSettings(c))
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
     }
 
     private void power() {
@@ -357,6 +468,15 @@ final class LinuxControls extends FrameLayout {
         link.keyPair(page, usage, true, usage, false);
         if (shift) link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE1, false);
         for (int i = 0; i < 3; i++) setModifier(i, false);
+    }
+
+    private void tapCombo(int modUsage, int keyUsage) {
+        PanelLink link = linkProvider.get();
+        if (link == null) return;
+        for (int i = 0; i < 3; i++) setModifier(i, false);
+        link.hidKey(PanelLink.PAGE_KEYBOARD, modUsage, true);
+        link.keyPair(PanelLink.PAGE_KEYBOARD, keyUsage, true, keyUsage, false);
+        link.hidKey(PanelLink.PAGE_KEYBOARD, modUsage, false);
     }
 
     private int dp(float v) {

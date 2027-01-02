@@ -1545,7 +1545,63 @@ public final class SettingsActivity extends Activity {
                                 .setNegativeButton("Later", null)
                                 .show();
                     });
-            ui.footer(g, "Boot animation is removed (boots straight to live logs/desktop). Desktop environment, resolution, FPS cap, Direct DisplayLink, and Zink/Vulkan apply on next boot.");
+            ui.switchRow(g, "Wayland host (experimental)",
+                    "Xfce 4 and Sway only. Replaces Xvfb with atomic frames, cursor, menus, touch, smooth scroll, and real display Hz",
+                    LinuxDesktop.waylandHost(this),
+                    (button, checked) -> {
+                        LinuxDesktop.setWaylandHost(this, checked);
+                        button.post(this::render);
+                        Dialogs.builder(this)
+                                .setTitle("Restart Rootspace?")
+                                .setMessage("Wayland host " + (checked ? "enabled" : "disabled")
+                                        + ". Restart the app to apply it on the next boot.")
+                                .setPositiveButton("Restart now", (d, which) -> {
+                                    android.content.Context app = getApplicationContext();
+                                    new Thread(() -> {
+                                        Kernel.shutdown(app);
+                                        android.content.Intent intent = new android.content.Intent(app, HomeActivity.class);
+                                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                                        app.startActivity(intent);
+                                        System.exit(0);
+                                    }, "restart-wayland").start();
+                                })
+                                .setNegativeButton("Later", null)
+                                .show();
+                    });
+            ui.switchRow(g, "VirGL 3D (experimental)",
+                    "Unrooted Mali/GLES 3D via Mesa virpipe and /run/rootspace/virgl.sock (falls back to software GL if absent)",
+                    LinuxGpuConfig.virglEnabled(this),
+                    (button, checked) -> {
+                        LinuxGpuConfig.setVirglEnabled(this, checked);
+                        button.post(this::render);
+                    });
+            ui.switchRow(g, "System V IPC (--sysvipc)",
+                    "Emulate shm*, sem*, and msg* syscalls in PRoot (memfd/ashmem backed; disable if an app misbehaves)",
+                    LinuxDesktop.sysvipc(this),
+                    (button, checked) -> {
+                        LinuxDesktop.setSysvipc(this, checked);
+                        button.post(this::render);
+                    });
+            boolean sharedA = AndroidStorageMount.isUsingSharedStorage(this);
+            String bindA = AndroidStorageMount.currentBindPath(this);
+            row(g, "Android storage (A:)",
+                    sharedA ? bindA + " (shared)" : "App data only \u2014 tap to grant All files access",
+                    v -> {
+                        if (sharedA) {
+                            Dialogs.builder(this)
+                                    .setTitle("Android storage (A:)")
+                                    .setMessage("Mounted at /mnt/android and /a:\n" + bindA
+                                            + "\n\nNote: Android mounts shared storage noexec; run scripts via sh/bash/python.")
+                                    .setPositiveButton(android.R.string.ok, null)
+                                    .show();
+                        } else {
+                            try {
+                                startActivity(AndroidStorageMount.requestAccessIntent(this));
+                            } catch (android.content.ActivityNotFoundException ignored) { }
+                        }
+                    });
+            ui.footer(g, "Boot animation is removed (boots straight to live logs/desktop). Desktop environment, resolution, FPS cap, Direct DisplayLink, VirGL 3D, System V IPC, and Zink/Vulkan apply on next boot.");
 
             LinearLayout live = group("Instant controls");
             boolean hostGpu = LinuxGpuConfig.hostPresentationEnabled(this);
@@ -1572,7 +1628,31 @@ public final class SettingsActivity extends Activity {
                         LinuxDesktop.setNaturalScroll(this, checked);
                         button.post(this::render);
                     });
-            ui.footer(live, "These controls apply immediately without restarting Linux.");
+            String[] capsIds = {"normal", "super", "ctrl", "alt", "esc"};
+            String[] capsLabels = {"Normal (Caps Lock)", "Super / Meta (best for Sway)", "Ctrl", "Alt", "Escape"};
+            String capsCur = LinuxDesktop.capsLockMode(this);
+            String capsLabel = capsLabels[0];
+            for (int i = 0; i < capsIds.length; i++) {
+                if (capsIds[i].equals(capsCur)) { capsLabel = capsLabels[i]; break; }
+            }
+            row(live, "Hardware Caps Lock key", capsLabel, v ->
+                Dialogs.builder(this)
+                        .setTitle("Hardware Caps Lock key")
+                        .setItems(capsLabels, (d, which) -> {
+                            LinuxDesktop.setCapsLockMode(this, capsIds[which]);
+                            render();
+                        })
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show());
+            int curSuper = LinuxDesktop.customSuperKey(this);
+            row(live, "Custom Super / Meta key",
+                    curSuper == 0 ? "Tap to bind any physical key" : LinuxDesktop.describeEncodedKey(curSuper),
+                    v -> captureHardwareKeyDialog("Bind Super / Meta key", true));
+            int curAlt = LinuxDesktop.customAltKey(this);
+            row(live, "Custom Alt key",
+                    curAlt == 0 ? "Tap to bind any physical key" : LinuxDesktop.describeEncodedKey(curAlt),
+                    v -> captureHardwareKeyDialog("Bind Alt key", false));
+            ui.footer(live, "Applies immediately. Bind any physical key Android delivers to Rootspace (no Android Settings page needed). Hardware Fn keys are intercepted by firmware before apps see them.");
         }
         if (current == Device.PHONE && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
@@ -3420,6 +3500,37 @@ public final class SettingsActivity extends Activity {
     }
 
     private boolean startingSafe;
+
+    private void captureHardwareKeyDialog(String title, boolean isSuper) {
+        Dialogs.Modal[] holder = new Dialogs.Modal[1];
+        Dialogs.Modal dialog = Dialogs.builder(this)
+                .setTitle(title)
+                .setMessage("Press any key on your hardware keyboard now.\n\n"
+                        + "Note: firmware intercepts Fn before Android sees it. "
+                        + "Try Caps Lock, Search, Globe, Menu, Right Ctrl, or Right Alt.")
+                .setNeutralButton("Clear", (d, w) -> {
+                    if (isSuper) LinuxDesktop.setCustomSuperKey(this, 0);
+                    else LinuxDesktop.setCustomAltKey(this, 0);
+                    render();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .create();
+        holder[0] = dialog;
+        dialog.setOnKeyListener((d, keyCode, event) -> {
+            if (event.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.getScanCode() == 0) return false;
+            if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP
+                    || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) return false;
+            int encoded = LinuxDesktop.encodeHardwareKey(keyCode, event.getScanCode());
+            if (encoded == 0) return false;
+            if (isSuper) LinuxDesktop.setCustomSuperKey(this, encoded);
+            else LinuxDesktop.setCustomAltKey(this, encoded);
+            if (holder[0] != null) holder[0].dismiss();
+            render();
+            return true;
+        });
+        dialog.show();
+    }
 
     private void safeStart() {
         if (startingSafe || deleting) return;

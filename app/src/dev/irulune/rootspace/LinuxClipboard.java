@@ -106,7 +106,7 @@ final class LinuxClipboard {
         if (activity == null || !Device.current(activity).linux()) return;
         stop();
         activeRef = new WeakReference<>(activity);
-        clipDir = new File(Device.LINUX_ARCH.home(activity), "run/" + DIR_NAME);
+        clipDir = new File(LinuxMachines.activeHome(activity), "run/" + DIR_NAME);
         if (!isEnabled(activity)) return;
 
         ensureIo();
@@ -644,7 +644,7 @@ final class LinuxClipboard {
 
     private static File dirFor(Context c) {
         if (clipDir != null) return clipDir;
-        File dir = new File(Device.LINUX_ARCH.home(c), "run/" + DIR_NAME);
+        File dir = new File(LinuxMachines.activeHome(c), "run/" + DIR_NAME);
         clipDir = dir;
         return dir;
     }

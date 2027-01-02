@@ -11,8 +11,10 @@ import android.content.SharedPreferences;
  */
 final class LinuxDesktop {
     private static final String PREFS = "linux";
-    private static final String KEY_DE = "desktop_env";
-    private static final String KEY_RES = "resolution";
+    static final String KEY_DE = "desktop_env";
+    static final String KEY_RES = "resolution";
+    static final String KEY_FPS_CAP = "fps_cap";
+    static final String KEY_WAYLAND_HOST = "wayland_host";
     private static final String KEY_GPU = "vulkan_zink";
     private static final String KEY_NATIVE_BOOT = "native_boot_screen";
 
@@ -24,7 +26,7 @@ final class LinuxDesktop {
                 "xorg-server-xvfb xorg-xauth plasma-desktop konsole dolphin dbus mesa libxtst ttf-dejavu sudo",
                 "dbus-run-session startplasma-x11", false),
         SWAY("sway", "Sway", "Not tested",
-                "xorg-server-xvfb xorg-xauth sway foot wofi polkit dbus mesa libxtst ttf-dejavu sudo",
+                "xorg-server-xvfb xorg-xauth sway swaybg foot wofi polkit dbus mesa libxtst ttf-dejavu sudo",
                 "export WLR_BACKENDS=x11\nexport WLR_NO_HARDWARE_CURSORS=1\nexport WLR_RENDERER_ALLOW_SOFTWARE=1\nexport WLR_RENDERER=pixman\nexport XDG_SESSION_TYPE=wayland\nexport XDG_CURRENT_DESKTOP=sway\ndbus-run-session sway", true),
         HYPRLAND("hyprland", "Hyprland", "Does not work on Android: needs a graphics device apps cannot use",
                 "xorg-server-xvfb xorg-xauth hyprland cage foot wofi polkit dbus mesa libxtst ttf-dejavu sudo",
@@ -59,8 +61,11 @@ final class LinuxDesktop {
 
     enum Resolution {
         HD("1280x720", 1280, 720, "1280×720 (HD, fast)"),
+        WXGA("1280x800", 1280, 800, "1280×800 (Tablet 16:10, fast)"),
         HD_PLUS("1600x900", 1600, 900, "1600×900 (Balanced)"),
         FHD("1920x1080", 1920, 1080, "1920×1080 (Full HD)"),
+        WUXGA("1920x1200", 1920, 1200, "1920×1200 (Tablet 16:10)"),
+        WQXGA("2560x1600", 2560, 1600, "2560×1600 (Tablet QHD+)"),
         /** The screen's own size, filled in by resolution(). */
         NATIVE("native", 1280, 720, "Native (screen resolution, slower)");
 
@@ -144,6 +149,71 @@ final class LinuxDesktop {
 
     static void setDirectDisplayLink(Context c, boolean enabled) {
         prefs(c).edit().putBoolean(KEY_DIRECT_DL, enabled).apply();
+    }
+
+    static boolean waylandHost(Context c) {
+        return prefs(c).getBoolean("wayland_host", false);
+    }
+
+    static void setWaylandHost(Context c, boolean enabled) {
+        prefs(c).edit().putBoolean("wayland_host", enabled).apply();
+    }
+
+    private static final String KEY_SYSVIPC = "sysvipc";
+
+    /** Whether PRoot's built-in System V IPC emulation (--sysvipc) is enabled. */
+    static boolean sysvipc(Context c) {
+        return prefs(c).getBoolean(KEY_SYSVIPC, true);
+    }
+
+    static void setSysvipc(Context c, boolean enabled) {
+        prefs(c).edit().putBoolean(KEY_SYSVIPC, enabled).apply();
+    }
+
+    static final String KEY_CAPS_LOCK_MODE = "caps_lock_mode";
+    static final String KEY_CUSTOM_SUPER_KEY = "custom_super_key";
+    static final String KEY_CUSTOM_ALT_KEY = "custom_alt_key";
+
+    /** Remaps physical Caps Lock for tablet keyboards without a Super/Meta key. */
+    static String capsLockMode(Context c) {
+        return prefs(c).getString(KEY_CAPS_LOCK_MODE, "normal");
+    }
+
+    static void setCapsLockMode(Context c, String mode) {
+        prefs(c).edit().putString(KEY_CAPS_LOCK_MODE, mode).apply();
+    }
+
+    /** Encoded custom key binding: scanCode (>0) or -keyCode (<0), 0 = disabled. */
+    static int customSuperKey(Context c) {
+        return prefs(c).getInt(KEY_CUSTOM_SUPER_KEY, 0);
+    }
+
+    static void setCustomSuperKey(Context c, int encoded) {
+        prefs(c).edit().putInt(KEY_CUSTOM_SUPER_KEY, encoded).apply();
+    }
+
+    static int customAltKey(Context c) {
+        return prefs(c).getInt(KEY_CUSTOM_ALT_KEY, 0);
+    }
+
+    static void setCustomAltKey(Context c, int encoded) {
+        prefs(c).edit().putInt(KEY_CUSTOM_ALT_KEY, encoded).apply();
+    }
+
+    static int encodeHardwareKey(int keyCode, int scanCode) {
+        if (scanCode > 0) return scanCode;
+        return keyCode > 0 ? -keyCode : 0;
+    }
+
+    static boolean matchesEncodedKey(int encoded, int keyCode, int scanCode) {
+        if (encoded == 0) return false;
+        return encoded > 0 ? scanCode == encoded : keyCode == -encoded;
+    }
+
+    static String describeEncodedKey(int encoded) {
+        if (encoded == 0) return "None";
+        if (encoded > 0) return "Scan code " + encoded;
+        return android.view.KeyEvent.keyCodeToString(-encoded);
     }
 
     static boolean useVulkanZink(Context c) {

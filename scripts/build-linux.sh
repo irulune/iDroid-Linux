@@ -48,6 +48,16 @@ else
   echo "build-linux.sh: skipping liblinuxbridge.so (install gcc-aarch64-linux-gnu)"
 fi
 
+# Wayland host (glibc), an experiment that the app does not start yet. See docs/wayland-host.md.
+WL_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && command -v wayland-scanner >/dev/null 2>&1 &&
+   PKG_CONFIG_LIBDIR=$WL_LIBDIR pkg-config --exists wayland-server xkbcommon wayland-protocols; then
+  echo "== Building liblinuxwlhost.so (glibc arm64)"
+  PKG_CONFIG_LIBDIR=$WL_LIBDIR sh scripts/build-wlhost.sh aarch64-linux-gnu-gcc "$OUT/liblinuxwlhost.so"
+else
+  echo "build-linux.sh: skipping liblinuxwlhost.so (install arm64 libwayland-dev and libxkbcommon-dev)"
+fi
+
 # PRoot + libtalloc (GPL-2.0-or-later, GPL-3.0 compatible) with seccomp acceleration.
 if [ "${BUILD_PROOT:-1}" = "1" ] && command -v git >/dev/null 2>&1 && command -v make >/dev/null 2>&1; then
   SRC=work/src/linux

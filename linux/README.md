@@ -15,6 +15,7 @@ connects directly to Rootspace's existing `PanelLink` / `PanelView` surface.
 | `rootspace_linux_proto.h` | header | Shared binary structs for `/run/rootspace/fb0.raw` (`ILFB`) and `/run/rootspace/input.sock` (`ILIN`). |
 | `display/rootspace-linux-display.c` | `liblinuxdisplay.so` | Android host daemon speaking the exact `PanelLink` (`kernel/hostlink.h`) wire protocol over `panel.sock`. Maps `<home>/run/fb0.raw` and relays touch/pointer/mouse/keyboard/wheel events to `<home>/run/input.sock`. |
 | `guest/rootspace-linux-bridge.c` | `liblinuxbridge.so` | Guest-side glibc binary copied into `/usr/local/bin/rootspace-linux-bridge` inside Arch Linux ARM. Renders live `pacman`/boot output during first-run setup (`--console`), then mirrors `Xvfb`'s `-fbdir` XWD framebuffer to `/run/rootspace/fb0.raw` and injects input via `dlopen`'d `libX11.so.6` + `libXtst.so.6` (`--xvfb`). |
+| `guest/rootspace-wlhost.c` | `liblinuxwlhost.so` | Experimental Wayland host that writes `fb0.raw` in place of `Xvfb`. Opt-in from Settings, for Xfce and Sway ([docs](../docs/wayland-host.md)). |
 | `guest/font8x16.h` | header | Compact clean-room 5×7 bitmap font for the live boot and install console. |
 | `scripts/build-linux.sh` | script | Builds `liblinuxdisplay.so`, `liblinuxbridge.so`, `libproot.so`, and `libprootloader.so` into `build/linux/`. |
 
@@ -32,6 +33,29 @@ Configured by `app/src/dev/irulune/rootspace/LinuxDesktop.java` and launched by 
 
 - Software rendering (`LIBGL_ALWAYS_SOFTWARE=1`) is enabled by default for maximum compatibility across Adreno/Mali/PowerVR devices.
 - Optional **Vulkan / Zink** mode can be toggled in **Settings → Linux Desktop** (passes `MESA_LOADER_DRIVER_OVERRIDE=zink` and `GALLIUM_DRIVER=zink`).
+
+## System V IPC (`--sysvipc`)
+
+PRoot's built-in `sysvipc` extension is compiled directly into `libproot.so` (`termux/proot`) and
+enabled by default via `--sysvipc` in `LinuxRuntime.java`. It emulates `shm*`, `sem*`, and `msg*`
+syscalls in userspace (using `memfd_create` on Android 10+ with `/dev/ashmem` fallback and a
+socket under `PROOT_TMP_DIR`), which desktop apps and tools such as `fakeroot` rely on. You can
+disable it per next boot in **Settings → Linux → System V IPC (--sysvipc)**.
+
+## Separate machine environments
+
+Each machine created in **New Machine** owns an isolated `root/`, `run/`, `tmp/`, and `.installed`
+marker under `files/linux/arch/machines/<id>/` (the original `default` machine remains at
+`files/linux/arch/`). Deleting a non-default machine removes its directory in the background.
+
+## Hardware keyboards
+
+Android intercepts hardware `Fn` keys in firmware/OS before apps receive them, so unrooted apps
+cannot reliably detect `Fn` combos, and some OEM ROMs omit Android's modifier-key remap screen.
+Instead, Rootspace enables attached/pogo alphabetic keyboards in Linux mode
+(`Keyboard.setAllowInternal(true)`), provides an instant **Hardware Caps Lock key** remap
+(`Normal`, `Super / Meta`, `Ctrl`, `Alt`, `Escape`), and includes in-app **Custom Super / Meta**
+and **Custom Alt** key binders in **Settings → Linux → Instant controls**.
 
 ## Android storage mount
 

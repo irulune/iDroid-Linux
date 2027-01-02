@@ -143,7 +143,7 @@ final class LinuxScale {
         final Context app = c.getApplicationContext();
         new Thread(() -> {
             try {
-                File home = Device.LINUX_ARCH.home(app);
+                File home = LinuxMachines.activeHome(app);
                 File root = new File(home, "root");
                 if (root.isDirectory()) {
                     writeHostConfigs(root, targetDpi);

@@ -30,6 +30,7 @@ final class PanelLink {
     private static final int KEYBOARD_KEY = 0x4b4b4449; // 'IDKK'
     private static final int KEYBOARD_LEDS = 0x4C4B4449; // 'IDKL'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
+    private static final int VSYNC = 0x53564449;  // 'IDVS': Android Choreographer vsync tick (Linux)
     static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int LOCATION_SENSOR = 8;
@@ -223,6 +224,16 @@ final class PanelLink {
     synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
         if (!inputReady) return;
         sample(nanos, POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y);
+    }
+
+    /** Sends an Android Choreographer vsync tick so rootspace-wlhost aligns frame callbacks. */
+    synchronized void vsync(long frameTimeNanos, long periodNanos) {
+        if (!running || socket == null || !outbox.isEmpty()) return;
+        packet(VSYNC)
+                .putInt((int) frameTimeNanos)
+                .putInt((int) (frameTimeNanos >>> 32))
+                .putInt((int) periodNanos)
+                .putInt(0);
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
@@ -450,6 +461,10 @@ final class PanelLink {
     }
 
     private void readLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        } catch (SecurityException | IllegalArgumentException ignored) {
+        }
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
         int attempt = 0;

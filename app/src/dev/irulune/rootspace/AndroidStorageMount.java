@@ -85,7 +85,7 @@ final class AndroidStorageMount {
         boolean isShared = false;
         File source = null;
         if (hasStorageAccess(c) && isExternalStorageMounted()) {
-            File shared = sharedStorageRoot();
+            File shared = sharedStorageRoot(c);
             if (isReadableDir(shared)) {
                 source = shared;
                 isShared = true;
@@ -150,11 +150,44 @@ final class AndroidStorageMount {
         return intent;
     }
 
+    static boolean isUsingSharedStorage(Context c) {
+        if (!hasStorageAccess(c) || !isExternalStorageMounted()) return false;
+        File shared = sharedStorageRoot(c);
+        return isReadableDir(shared);
+    }
+
+    static String currentBindPath(Context c) {
+        if (isUsingSharedStorage(c)) {
+            File shared = sharedStorageRoot(c);
+            if (shared != null) return shared.getPath();
+        }
+        File appExternal = c.getExternalFilesDir(null);
+        return appExternal != null ? appExternal.getPath() : "Unavailable";
+    }
+
+    static void writeUserBookmark(File root, String user) throws IOException {
+        if (root == null || user == null || user.isEmpty()) return;
+        ensureGtkBookmark(new File(root, "home/" + user + "/.config/gtk-3.0/bookmarks"));
+    }
+
     @SuppressWarnings("deprecation")
-    private static File sharedStorageRoot() {
-        // Dynamically resolves the current Android user's shared storage root
-        // (e.g. /storage/emulated/0 or /storage/emulated/10) without hardcoding user 0.
-        return Environment.getExternalStorageDirectory();
+    private static File sharedStorageRoot(Context c) {
+        File env = Environment.getExternalStorageDirectory();
+        if (isReadableDir(env)) return env;
+        // Multi-user / secondary profile fallback: derive /storage/emulated/<userId> from /data/user/<id>/.
+        if (c != null && c.getFilesDir() != null) {
+            String p = c.getFilesDir().getPath();
+            if (p.startsWith("/data/user/")) {
+                String rest = p.substring("/data/user/".length());
+                int slash = rest.indexOf('/');
+                String uid = slash > 0 ? rest.substring(0, slash) : rest;
+                if (!uid.isEmpty()) {
+                    File cand = new File("/storage/emulated/" + uid);
+                    if (isReadableDir(cand)) return cand;
+                }
+            }
+        }
+        return env;
     }
 
     private static boolean isExternalStorageMounted() {

@@ -34,7 +34,13 @@ static int send_all(int fd, const void *p, size_t n) {
 }
 
 static int silent(const unsigned char *p, size_t n) {
-    while (n--) if (*p++) return 0;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (w) return 0;
+    }
+    for (; i < n; i++) if (p[i]) return 0;
     return 1;
 }
 

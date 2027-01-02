@@ -42,7 +42,7 @@ final class HostSocket implements Closeable {
             s.connect(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
                 throw new IOException("another user's socket: " + path);
-            try { s.setReceiveBufferSize(4 * 1024 * 1024); } catch (IOException ignored) { }
+            try { s.setReceiveBufferSize(8 * 1024 * 1024); } catch (IOException ignored) { }
             return new HostSocket(s);
         } catch (IOException | RuntimeException e) {
             try { s.close(); } catch (IOException ignored) { }

@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -34,6 +35,7 @@
 
 #if defined(__ANDROID__)
 #include <android/hardware_buffer.h>
+#include <android/rect.h>
 #include "../../app/jni/display_link.h"
 #endif
 
@@ -70,6 +72,7 @@ static void futex_wait_seq(_Atomic uint32_t *seq, uint32_t expected, long timeou
 #define ID_PAD_TOUCH     0x54474449u /* 'IDGT' */
 #define ID_POINTER       0x54504449u /* 'IDPT' */
 #define ID_WHEEL         0x52434449u /* 'IDCR' */
+#define ID_VSYNC         0x53564449u /* 'IDVS' */
 #define ID_SENSOR        0x4E534449u /* 'IDSN' */
 #define ID_DEVICE_MOTION 0x4D444449u /* 'IDDM' */
 #define ID_COMPASS       0x4D434449u /* 'IDCM' */
@@ -90,6 +93,9 @@ static uint32_t g_width = 1280;
 static uint32_t g_height = 720;
 static uint32_t g_refresh_hz = 60;
 static bool g_use_display_link = false;
+static _Atomic uint64_t g_pending_input_ns = 0;
+
+static uint64_t monotonic_ns(void);
 
 static void on_signal(int sig) {
     (void)sig;
@@ -217,6 +223,13 @@ static int listen_unix(const char *path) {
 }
 
 static void forward_input(const struct IlInputEvent *ev) {
+    if (ev->type == ILIN_TOUCH || ev->type == ILIN_POINTER
+            || ev->type == ILIN_MOUSE || ev->type == ILIN_WHEEL) {
+        uint64_t expected = 0;
+        atomic_compare_exchange_strong_explicit(
+                &g_pending_input_ns, &expected, monotonic_ns(),
+                memory_order_release, memory_order_relaxed);
+    }
     pthread_mutex_lock(&g_input_mu);
     if (g_input_client >= 0) {
         ssize_t n = send(g_input_client, ev, sizeof(*ev), MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -280,6 +293,7 @@ static bool init_fb(const char *path, uint32_t w, uint32_t h) {
         return false;
     }
     struct IlfbHeader *hdr = (struct IlfbHeader *)m;
+    memset(hdr, 0, sizeof(*hdr));
     hdr->magic = ILFB_MAGIC;
     hdr->version = ILFB_VERSION;
     hdr->width = w;
@@ -287,8 +301,7 @@ static bool init_fb(const char *path, uint32_t w, uint32_t h) {
     hdr->stride = w * 4u;
     hdr->format = 0u;
     hdr->flags = 0u;
-    hdr->dirty_y0 = 0u;
-    hdr->dirty_y1 = h;
+    ilfb_record_damage(hdr, 2u, 0u, h);
     /* Fill background with dark slate (#0F172A) RGBA8888 so screen is visibly alive on start */
     uint32_t *px = (uint32_t *)(m + ILFB_HEADER_SIZE);
     const uint32_t bg = 0xFF2A170Fu; /* little-endian R=0F G=17 B=2A A=FF */
@@ -420,6 +433,25 @@ static void *panel_reader_thread(void *arg) {
             ev.wx = dx;
             ev.wy = dy;
             forward_input(&ev);
+        } else if (magic == ID_VSYNC) {
+            uint32_t vs_lo, vs_hi, period;
+            memcpy(&vs_lo, buf + 0, 4);
+            memcpy(&vs_hi, buf + 4, 4);
+            memcpy(&period, buf + 8, 4);
+            if (g_fb_map) {
+                struct IlfbHeader *hdr = (struct IlfbHeader *)g_fb_map;
+                uint64_t vs_ns = ((uint64_t)vs_hi << 32) | (uint64_t)vs_lo;
+                hdr->vsync_ns = vs_ns;
+                hdr->vsync_period_ns = (uint64_t)period;
+                atomic_fetch_add_explicit((_Atomic uint32_t *)&hdr->vsync_seq, 1u, memory_order_release);
+                if (hdr->flags & 4u) {
+                    ev.type = ILIN_VSYNC;
+                    ev.a = vs_lo;
+                    ev.b = vs_hi;
+                    ev.c = period;
+                    forward_input(&ev);
+                }
+            }
         } else if (magic == ID_CLOCK_REPLY) {
             uint32_t reply[4];
             uint64_t now = monotonic_ns();
@@ -453,6 +485,7 @@ struct DlState {
     uint64_t id[DL_SLOTS];
     uint32_t stride_px[DL_SLOTS];
     bool in_flight[DL_SLOTS];
+    int release_fence[DL_SLOTS];
     uint32_t sent_seq[DL_SLOTS];
     uint32_t last_fb_seq[DL_SLOTS];
     bool valid[DL_SLOTS];
@@ -467,6 +500,10 @@ static void dl_close(struct DlState *st) {
         st->fd = -1;
     }
     for (int i = 0; i < DL_SLOTS; ++i) {
+        if (st->release_fence[i] >= 0) {
+            close(st->release_fence[i]);
+            st->release_fence[i] = -1;
+        }
         if (st->buf[i]) {
             AHardwareBuffer_release(st->buf[i]);
             st->buf[i] = NULL;
@@ -488,10 +525,31 @@ static void dl_init(struct DlState *st, bool enabled) {
     st->showing = true;
     st->fd = -1;
     st->next_frame_seq = 1u;
+    for (int i = 0; i < DL_SLOTS; ++i) st->release_fence[i] = -1;
+}
+
+static void dl_poll_fences(struct DlState *st, int timeout_ms) {
+    for (int i = 0; i < DL_SLOTS; ++i) {
+        int fd = st->release_fence[i];
+        if (fd < 0) continue;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int r = poll(&pfd, 1, timeout_ms);
+        if (r > 0) {
+            close(fd);
+            st->release_fence[i] = -1;
+            st->in_flight[i] = false;
+        } else if (r < 0 && errno != EINTR) {
+            close(fd);
+            st->release_fence[i] = -1;
+            st->valid[i] = false;
+            st->in_flight[i] = false;
+        }
+    }
 }
 
 static void dl_drain(struct DlState *st) {
     if (st->fd < 0) return;
+    dl_poll_fences(st, 0);
     for (;;) {
         struct DisplayPacket p;
         _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 2)];
@@ -530,11 +588,18 @@ static void dl_drain(struct DlState *st) {
                     if (st->in_flight[i] && st->sent_seq[i] == p.a) {
                         if ((p.b & kDisplayReleaseFence) && fence >= 0) {
                             struct pollfd pfd = { .fd = fence, .events = POLLIN };
-                            poll(&pfd, 1, 50);
-                            close(fence);
+                            int pr = poll(&pfd, 1, 0);
+                            if (pr > 0) {
+                                close(fence);
+                                st->in_flight[i] = false;
+                            } else {
+                                if (st->release_fence[i] >= 0) close(st->release_fence[i]);
+                                st->release_fence[i] = fence;
+                            }
                             fence = -1;
+                        } else {
+                            st->in_flight[i] = false;
                         }
-                        st->in_flight[i] = false;
                         break;
                     }
                 }
@@ -622,13 +687,16 @@ static void dl_record_dirty(struct DlState *st, uint32_t seq, uint32_t y0, uint3
 /* Returns: 0 = not handled (use PanelLink), 1 = presented via DisplayLink, 2 = retry later. */
 static int dl_present(struct DlState *st, struct IlfbHeader *hdr, uint32_t seq1,
                       uint32_t last_seq, uint32_t dy0, uint32_t dy1, bool stuck_odd,
-                      uint64_t now_ns) {
+                      uint64_t now_ns, bool *out_full) {
+    if (out_full) *out_full = false;
     if (!dl_connect_if_needed(st, now_ns)) return 0;
     dl_drain(st);
     if (st->fd < 0) return 0;
 
-    bool full = stuck_odd || (seq1 != last_seq + 2u) || (dy1 <= dy0) || (dy1 > g_height);
-    dl_record_dirty(st, seq1, full ? 0u : dy0, full ? g_height : dy1);
+    uint32_t my0 = 0u, my1 = g_height;
+    bool partial = !stuck_odd && ilfb_merge_damage(hdr, last_seq, seq1, g_height, &my0, &my1);
+    (void)dy0; (void)dy1;
+    dl_record_dirty(st, seq1, partial ? my0 : 0u, partial ? my1 : g_height);
     if (!st->showing) return 1;
 
     int slot = -1;
@@ -636,8 +704,22 @@ static int dl_present(struct DlState *st, struct IlfbHeader *hdr, uint32_t seq1,
         if (!st->in_flight[i]) { slot = i; break; }
     }
     if (slot < 0) {
-        struct pollfd pfd = { .fd = st->fd, .events = POLLIN };
-        if (poll(&pfd, 1, 16) > 0) dl_drain(st);
+        dl_poll_fences(st, 0);
+        for (int i = 0; i < DL_SLOTS; ++i) {
+            if (!st->in_flight[i]) { slot = i; break; }
+        }
+    }
+    if (slot < 0) {
+        struct pollfd pfds[1 + DL_SLOTS];
+        int nfds = 0;
+        pfds[nfds++] = (struct pollfd){ .fd = st->fd, .events = POLLIN };
+        for (int i = 0; i < DL_SLOTS; ++i) {
+            if (st->release_fence[i] >= 0) {
+                pfds[nfds++] = (struct pollfd){ .fd = st->release_fence[i], .events = POLLIN };
+            }
+        }
+        int pr = poll(pfds, (nfds_t)nfds, 2);
+        if (pr > 0) dl_drain(st);
         if (st->fd < 0) return 0;
         for (int i = 0; i < DL_SLOTS; ++i) {
             if (!st->in_flight[i]) { slot = i; break; }
@@ -665,9 +747,12 @@ static int dl_present(struct DlState *st, struct IlfbHeader *hdr, uint32_t seq1,
             uy1 = g_height;
         }
     }
+    if (out_full) *out_full = (uy0 == 0u && uy1 == g_height);
 
+    const ARect dirty = { 0, (int32_t)uy0, (int32_t)g_width, (int32_t)uy1 };
+    const ARect *dirty_ptr = (uy0 > 0u || uy1 < g_height) ? &dirty : NULL;
     void *mapped = NULL;
-    if (AHardwareBuffer_lock(st->buf[slot], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &mapped) != 0
+    if (AHardwareBuffer_lock(st->buf[slot], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, dirty_ptr, &mapped) != 0
             || !mapped) {
         dl_close(st);
         return 0;
@@ -690,6 +775,7 @@ static int dl_present(struct DlState *st, struct IlfbHeader *hdr, uint32_t seq1,
     AHardwareBuffer_unlock(st->buf[slot], NULL);
     if (seq2 != seq1) {
         st->valid[slot] = false;
+        usleep(200);
         return 2;
     }
 
@@ -731,6 +817,11 @@ static void serve_panel_client(int fd) {
     uint64_t last_frame_ns = monotonic_ns();
     uint64_t odd_since_ns = 0;
 
+    uint64_t stat_win_start_ns = last_frame_ns;
+    uint64_t stat_frames = 0, stat_partial = 0, stat_full = 0, stat_retries = 0;
+    uint64_t stat_frame_ns_sum = 0, stat_frame_ns_max = 0;
+    uint64_t stat_in_samples = 0, stat_in_ns_sum = 0, stat_in_ns_max = 0;
+
     struct IlfbHeader *hdr = (struct IlfbHeader *)g_fb_map;
     uint8_t *px_copy = (uint8_t *)malloc((size_t)g_width * (size_t)g_height * 4u);
     bool sent = false; /* a new client needs a whole frame first */
@@ -763,49 +854,93 @@ static void serve_panel_client(int fd) {
             if (w == g_width && h == g_height) {
                 uint32_t dy0 = hdr->dirty_y0;
                 uint32_t dy1 = hdr->dirty_y1;
+                bool did_present = false;
+                bool was_full = false;
+                bool via_dl = false;
 #if defined(__ANDROID__)
-                int dlr = dl_present(&dl, hdr, seq1, last_seq, dy0, dy1, stuck_odd, now_ns);
+                int dlr = dl_present(&dl, hdr, seq1, last_seq, dy0, dy1, stuck_odd, now_ns, &was_full);
                 if (dlr == 1) {
-                    sent = true;
-                    last_seq = seq1;
-                    last_frame_ns = now_ns;
-                    odd_since_ns = 0;
-                    continue;
+                    did_present = true;
+                    via_dl = true;
                 } else if (dlr == 2) {
+                    stat_retries++;
                     continue;
                 }
 #endif
-                /* Use producer's dirty row span when no frame was skipped; otherwise send full frame. */
-                bool partial = sent && !stuck_odd && (seq1 == last_seq + 2u)
-                        && (dy1 > dy0) && (dy1 <= h);
-                uint32_t y0 = partial ? dy0 : 0u;
-                uint32_t y1 = partial ? dy1 : h;
-                size_t row = (size_t)w * 4u;
-                size_t bytes = (size_t)(y1 - y0) * row;
-                memcpy(px_copy, g_fb_map + ILFB_HEADER_SIZE + (size_t)y0 * row, bytes);
-                atomic_thread_fence(memory_order_acquire);
-                uint32_t seq2 = atomic_load_explicit((_Atomic uint32_t *)&hdr->seq, memory_order_acquire);
-                if (seq2 == seq1) {
-                    uint32_t fh[4] = {
-                        (y1 - y0 < h) ? ID_ROWS : ID_FRAME,
-                        w,
-                        h,
-                        (y1 - y0 < h) ? (y0 | ((y1 - y0) << 16)) : seq1
-                    };
-                    if (!write_frame_iov(fd, fh, sizeof(fh), px_copy, bytes)) {
-                        break;
+                if (!did_present) {
+                    /* Merge dirty row spans across skipped publishes using v2 damage ring; otherwise full frame. */
+                    uint32_t y0 = 0u, y1 = h;
+                    bool partial = sent && !stuck_odd
+                            && ilfb_merge_damage(hdr, last_seq, seq1, h, &y0, &y1);
+                    if (!partial) { y0 = 0u; y1 = h; }
+                    was_full = (y1 - y0 == h);
+                    size_t row = (size_t)w * 4u;
+                    size_t bytes = (size_t)(y1 - y0) * row;
+                    memcpy(px_copy, g_fb_map + ILFB_HEADER_SIZE + (size_t)y0 * row, bytes);
+                    atomic_thread_fence(memory_order_acquire);
+                    uint32_t seq2 = atomic_load_explicit((_Atomic uint32_t *)&hdr->seq, memory_order_acquire);
+                    if (seq2 == seq1) {
+                        uint32_t fh[4] = {
+                            (y1 - y0 < h) ? ID_ROWS : ID_FRAME,
+                            w,
+                            h,
+                            (y1 - y0 < h) ? (y0 | ((y1 - y0) << 16)) : seq1
+                        };
+                        if (!write_frame_iov(fd, fh, sizeof(fh), px_copy, bytes)) {
+                            break;
+                        }
+                        did_present = true;
+                    } else {
+                        stat_retries++;
+                        usleep(200);
+                        continue;
+                    }
+                }
+                if (did_present) {
+                    uint64_t end_ns = monotonic_ns();
+                    uint64_t dur_ns = end_ns - now_ns;
+                    stat_frames++;
+                    if (was_full) stat_full++;
+                    else stat_partial++;
+                    stat_frame_ns_sum += dur_ns;
+                    if (dur_ns > stat_frame_ns_max) stat_frame_ns_max = dur_ns;
+                    uint64_t in_ns = atomic_exchange_explicit(&g_pending_input_ns, 0, memory_order_acq_rel);
+                    if (in_ns != 0 && end_ns >= in_ns) {
+                        uint64_t lag = end_ns - in_ns;
+                        /* Ignore stale timestamps that sat idle until an unrelated frame (e.g. 1 Hz clock tick). */
+                        if (lag <= 200000000ull) {
+                            stat_in_samples++;
+                            stat_in_ns_sum += lag;
+                            if (lag > stat_in_ns_max) stat_in_ns_max = lag;
+                        }
+                    }
+                    if ((end_ns - stat_win_start_ns) >= 1000000000ull) {
+                        double win_s = (double)(end_ns - stat_win_start_ns) / 1e9;
+                        double fps = (double)stat_frames / win_s;
+                        double avg_ms = stat_frames ? (double)stat_frame_ns_sum / (double)stat_frames / 1e6 : 0.0;
+                        double max_ms = (double)stat_frame_ns_max / 1e6;
+                        double in_avg = stat_in_samples ? (double)stat_in_ns_sum / (double)stat_in_samples / 1e6 : -1.0;
+                        double in_max = stat_in_samples ? (double)stat_in_ns_max / 1e6 : -1.0;
+                        fprintf(stderr,
+                                "TIMING[%s]: fps=%.1f frame_ms=%.2f/%.2f full=%llu partial=%llu retries=%llu in_ms=%.1f/%.1f\n",
+                                via_dl ? "DL" : "PL", fps, avg_ms, max_ms,
+                                (unsigned long long)stat_full, (unsigned long long)stat_partial,
+                                (unsigned long long)stat_retries, in_avg, in_max);
+                        stat_win_start_ns = end_ns;
+                        stat_frames = stat_partial = stat_full = stat_retries = 0;
+                        stat_frame_ns_sum = stat_frame_ns_max = 0;
+                        stat_in_samples = stat_in_ns_sum = stat_in_ns_max = 0;
                     }
                     sent = true;
                     last_seq = seq1;
-                    last_frame_ns = now_ns;
+                    last_frame_ns = end_ns;
                     odd_since_ns = 0;
                     continue;
                 }
-                continue;
             }
         }
         bool active = (now_ns - last_frame_ns) < 500000000ull;
-        long wait_ms = seq_odd ? 4 : (active ? 16 : 200);
+        long wait_ms = seq_odd ? 1 : (active ? 8 : 100);
         futex_wait_seq((_Atomic uint32_t *)&hdr->seq, seq1, wait_ms);
     }
 
@@ -857,6 +992,47 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
+
+#if defined(__linux__)
+    /* On big.LITTLE / DynamIQ SoCs (e.g. Helio G200), keep the display pump on the fast cores
+     * so frame copies and futex wakes don't migrate onto efficiency cores. */
+    {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu > 2 && ncpu <= CPU_SETSIZE) {
+            unsigned long freq[128] = {0};
+            unsigned long min_f = 0;
+            long count = ncpu < 128 ? ncpu : 128;
+            for (long c = 0; c < count; ++c) {
+                char path[96];
+                snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+                FILE *fp = fopen(path, "r");
+                if (!fp) continue;
+                unsigned long f = 0;
+                if (fscanf(fp, "%lu", &f) == 1 && f > 0) {
+                    freq[c] = f;
+                    if (!min_f || f < min_f) min_f = f;
+                }
+                fclose(fp);
+            }
+            if (min_f > 0) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                int fast = 0;
+                for (long c = 0; c < count; ++c) {
+                    if (freq[c] > min_f) {
+                        CPU_SET((int)c, &set);
+                        fast++;
+                    }
+                }
+                if (fast >= 2) {
+                    if (sched_setaffinity(0, sizeof(set), &set) == 0) {
+                        fprintf(stderr, "rootspace-linux-display: pinned to %d fast CPU cores\n", fast);
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     if (!init_fb(fb_path, g_width, g_height)) return 1;
 

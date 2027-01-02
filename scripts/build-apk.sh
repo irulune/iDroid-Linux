@@ -91,7 +91,7 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 "$CC" -O3 -march=armv8-a -fomit-frame-pointer -Wall -Wextra -std=c11 -fPIE -pie -o "$O/lib/arm64-v8a/liblinuxdisplay.so" \
   linux/display/rootspace-linux-display.c linux/display/audio-relay.c -pthread -landroid
 LINUX_LIBS="lib/arm64-v8a/liblinuxdisplay.so"
-for lbin in liblinuxbridge.so libproot.so libprootloader.so; do
+for lbin in liblinuxbridge.so liblinuxwlhost.so libproot.so libprootloader.so; do
   if [ -f "build/linux/$lbin" ]; then
     cp "build/linux/$lbin" "$O/lib/arm64-v8a/$lbin"
     LINUX_LIBS="$LINUX_LIBS lib/arm64-v8a/$lbin"

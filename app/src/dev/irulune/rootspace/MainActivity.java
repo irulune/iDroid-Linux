@@ -411,6 +411,7 @@ public class MainActivity extends Activity {
             return;
         }
         visible = self;
+        Keyboard.setAllowInternal(Device.current(this).linux());
         if (!Device.current(this).wifiBridge()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             WifiLink.stop();
@@ -731,11 +732,136 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean linuxFnDown, linuxFnSuperHeld, linuxFnAltHeld;
+    private boolean linuxCustomSuperHeld, linuxCustomAltHeld;
+    private int linuxCapsMappedUsage;
+
+    private int capsLockTargetUsage() {
+        String mode = LinuxDesktop.capsLockMode(this);
+        if ("super".equals(mode)) return 0xE3;
+        if ("ctrl".equals(mode)) return 0xE0;
+        if ("alt".equals(mode)) return 0xE2;
+        if ("esc".equals(mode)) return 0x29;
+        return 0;
+    }
+
+    private boolean handleLinuxFnKey(KeyEvent e) {
+        if (!Device.current(this).linux() || link == null) return false;
+        int action = e.getAction();
+        boolean down = action == KeyEvent.ACTION_DOWN;
+        boolean up = action == KeyEvent.ACTION_UP;
+        if (!down && !up) return false;
+        int code = e.getKeyCode();
+        int scan = e.getScanCode();
+        int customSuper = LinuxDesktop.customSuperKey(this);
+        if (LinuxDesktop.matchesEncodedKey(customSuper, code, scan)) {
+            if (down) {
+                if (!linuxCustomSuperHeld && e.getRepeatCount() == 0) {
+                    linuxCustomSuperHeld = true;
+                    link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE3, true);
+                }
+            } else if (linuxCustomSuperHeld) {
+                linuxCustomSuperHeld = false;
+                link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE3, false);
+            }
+            return true;
+        }
+        int customAlt = LinuxDesktop.customAltKey(this);
+        if (LinuxDesktop.matchesEncodedKey(customAlt, code, scan)) {
+            if (down) {
+                if (!linuxCustomAltHeld && e.getRepeatCount() == 0) {
+                    linuxCustomAltHeld = true;
+                    link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE2, true);
+                }
+            } else if (linuxCustomAltHeld) {
+                linuxCustomAltHeld = false;
+                link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE2, false);
+            }
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_CAPS_LOCK || scan == 58) {
+            if (down) {
+                int target = linuxCapsMappedUsage != 0 ? linuxCapsMappedUsage : capsLockTargetUsage();
+                if (target == 0) return false;
+                if (linuxCapsMappedUsage == 0 && e.getRepeatCount() == 0) {
+                    linuxCapsMappedUsage = target;
+                    link.hidKey(PanelLink.PAGE_KEYBOARD, target, true);
+                }
+                return true;
+            }
+            if (linuxCapsMappedUsage != 0) {
+                int target = linuxCapsMappedUsage;
+                linuxCapsMappedUsage = 0;
+                link.hidKey(PanelLink.PAGE_KEYBOARD, target, false);
+                return true;
+            }
+            return false;
+        }
+        if (code == KeyEvent.KEYCODE_FUNCTION || scan == 464) {
+            linuxFnDown = down;
+            return true;
+        }
+        boolean fnActive = linuxFnDown || e.isFunctionPressed();
+        if (code == KeyEvent.KEYCODE_X) {
+            if (down && (fnActive || linuxFnSuperHeld)) {
+                if (!linuxFnSuperHeld && e.getRepeatCount() == 0) {
+                    linuxFnSuperHeld = true;
+                    link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE3, true);
+                }
+                return true;
+            }
+            if (up && linuxFnSuperHeld) {
+                linuxFnSuperHeld = false;
+                link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE3, false);
+                return true;
+            }
+        } else if (code == KeyEvent.KEYCODE_COMMA) {
+            if (down && (fnActive || linuxFnAltHeld)) {
+                if (!linuxFnAltHeld && e.getRepeatCount() == 0) {
+                    linuxFnAltHeld = true;
+                    link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE2, true);
+                }
+                return true;
+            }
+            if (up && linuxFnAltHeld) {
+                linuxFnAltHeld = false;
+                link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE2, false);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void releaseLinuxFnKeys() {
+        linuxFnDown = false;
+        if (linuxCustomSuperHeld) {
+            linuxCustomSuperHeld = false;
+            if (link != null) link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE3, false);
+        }
+        if (linuxCustomAltHeld) {
+            linuxCustomAltHeld = false;
+            if (link != null) link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE2, false);
+        }
+        if (linuxCapsMappedUsage != 0) {
+            int target = linuxCapsMappedUsage;
+            linuxCapsMappedUsage = 0;
+            if (link != null) link.hidKey(PanelLink.PAGE_KEYBOARD, target, false);
+        }
+        if (linuxFnSuperHeld) {
+            linuxFnSuperHeld = false;
+            if (link != null) link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE3, false);
+        }
+        if (linuxFnAltHeld) {
+            linuxFnAltHeld = false;
+            if (link != null) link.hidKey(PanelLink.PAGE_KEYBOARD, 0xE2, false);
+        }
+    }
+
     @Override
     public boolean dispatchKeyShortcutEvent(KeyEvent e) {
         // Android can offer a chord here instead of dispatchKeyEvent. System-reserved
         // shortcuts that never reach this window remain Android's.
-        if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
+        if (!watch && !mac && link != null && (handleLinuxFnKey(e) || gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
         return super.dispatchKeyShortcutEvent(e);
     }
 
@@ -751,6 +877,14 @@ public class MainActivity extends Activity {
                 return super.dispatchKeyEvent(e);
             }
         }
+        if (Device.current(this).linux()) {
+            int code = e.getKeyCode();
+            if (code == KeyEvent.KEYCODE_VOLUME_UP
+                    || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                    || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+                return super.dispatchKeyEvent(e);
+            }
+        }
         if (tv && panel != null && panel.tvPhysicalKey(e)) return true;
         if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
@@ -758,7 +892,7 @@ public class MainActivity extends Activity {
         }
         // A physical keyboard's Back and volume keys belong to that keyboard, not
         // the host navigation bar or the phone's volume rocker.
-        if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
+        if (!watch && !mac && link != null && (handleLinuxFnKey(e) || gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
@@ -853,6 +987,7 @@ public class MainActivity extends Activity {
 
     private void inputFocus(boolean focused) {
         syncKeyCapture();
+        if (!focused) releaseLinuxFnKeys();
         if (watch || mac || link == null) return;
         if (tv && panel != null) panel.tvInputFocus(focused);
         link.keyboard.focus(focused);
@@ -1425,7 +1560,11 @@ public class MainActivity extends Activity {
         syncPerformanceOverlay(isInPictureInPictureMode());
         registerLockReceiver();
         maybePinScreen();
-        if (Device.current(this).linux()) LinuxClipboard.start(this);
+        if (Device.current(this).linux()) {
+            LinuxClipboard.start(this);
+            LinuxVolume.start(this);
+            LinuxWifi.start(this);
+        }
         if (lockEntryPending) {
             lockEntryPending = false;
             if (lockScreen() && !isInPictureInPictureMode()) {
@@ -1902,6 +2041,7 @@ public class MainActivity extends Activity {
             inputFocus(false);
         }
         if (volume != null) volume.stop();
+        if (Device.current(this).linux()) { LinuxVolume.stop(); LinuxWifi.stop(); }
         if (sound != null && !(visible == self && BackgroundService.keepAudio(sound))) sound.stop();
         if (panel != null && panel.guestLockPending()) {
             // A lock asked for above is still settling (a quick wake-and-leave): the

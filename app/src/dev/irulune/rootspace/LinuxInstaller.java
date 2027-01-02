@@ -57,14 +57,21 @@ final class LinuxInstaller {
 
     private LinuxInstaller() { }
 
+    private static volatile String installingMachineId;
+
     static boolean isRunning() {
         return running;
+    }
+
+    static boolean isInstalling(String machineId) {
+        return running && machineId != null && machineId.equals(installingMachineId);
     }
 
     static void stop() {
         stopRequested = true;
     }
 
+    /** Shared tarball download folder so machines reuse the same download cache path. */
     static File archiveFile(Context c) {
         File dir = new File(Device.LINUX_ARCH.home(c), "downloads");
         dir.mkdirs();
@@ -72,12 +79,20 @@ final class LinuxInstaller {
     }
 
     static File rootDir(Context c) {
-        return new File(Device.LINUX_ARCH.home(c), "root");
+        return new File(LinuxMachines.activeHome(c), "root");
     }
 
     static boolean isInstalled(Context c) {
-        File home = Device.LINUX_ARCH.home(c);
-        return new File(home, MARKER).exists() && new File(home, "root/usr/bin/pacman").exists();
+        return isInstalled(LinuxMachines.activeHome(c));
+    }
+
+    static boolean isInstalled(Context c, LinuxMachines.Machine m) {
+        return isInstalled(LinuxMachines.home(c, m));
+    }
+
+    static boolean isInstalled(File home) {
+        return home != null && new File(home, MARKER).exists()
+                && new File(home, "root/usr/bin/pacman").exists();
     }
 
     static void startDownloadAndInstall(Context c) {
@@ -90,7 +105,11 @@ final class LinuxInstaller {
 
     private static synchronized void startInternal(Context app, Uri localUri) {
         if (running) return;
+        final String targetId = LinuxMachines.activeId(app);
+        final File targetHome = LinuxMachines.home(app, targetId);
+        final LinuxDesktop.Environment targetEnv = LinuxDesktop.environment(app);
         running = true;
+        installingMachineId = targetId;
         stopRequested = false;
         status.phase = localUri == null ? Phase.DOWNLOADING : Phase.EXTRACTING;
         status.done = 0;
@@ -100,6 +119,7 @@ final class LinuxInstaller {
 
         new Thread(() -> {
             try {
+                targetHome.mkdirs();
                 File archive = archiveFile(app);
                 if (localUri == null) {
                     download(archive);
@@ -108,7 +128,7 @@ final class LinuxInstaller {
                     status.phase = Phase.IDLE;
                     return;
                 }
-                File root = rootDir(app);
+                File root = new File(targetHome, "root");
                 status.phase = Phase.EXTRACTING;
                 status.done = 0;
                 status.detail = "Preparing root filesystem";
@@ -139,9 +159,9 @@ final class LinuxInstaller {
 
                 status.phase = Phase.CONFIGURING;
                 status.detail = "Configuring Arch Linux ARM";
-                configureRootfs(app, root, LinuxDesktop.environment(app));
+                configureRootfs(app, root, targetEnv);
 
-                Files.write(new File(Device.LINUX_ARCH.home(app), MARKER).toPath(),
+                Files.write(new File(targetHome, MARKER).toPath(),
                         "ok\n".getBytes(StandardCharsets.UTF_8));
                 // Clean up tarball after successful extraction to reclaim storage.
                 if (localUri == null && archive.exists()) archive.delete();
@@ -154,6 +174,7 @@ final class LinuxInstaller {
                 status.phase = Phase.FAILED;
             } finally {
                 running = false;
+                installingMachineId = null;
             }
         }, "linux-installer").start();
     }
@@ -436,6 +457,17 @@ final class LinuxInstaller {
             }
         }
 
+        File bundledWlhost = new File(c.getApplicationInfo().nativeLibraryDir, "liblinuxwlhost.so");
+        File guestWlhost = new File(localBin, "rootspace-wlhost");
+        if (!bundledWlhost.exists()) {
+            guestWlhost.delete();
+        } else if (!guestWlhost.exists() || guestWlhost.length() != bundledWlhost.length()
+                || guestWlhost.lastModified() != bundledWlhost.lastModified()) {
+            copyFile(bundledWlhost, guestWlhost);
+            tryChmod(guestWlhost.getPath(), 0755);
+            guestWlhost.setLastModified(bundledWlhost.lastModified());
+        }
+
         // Patch pacman.conf for rootless proot + fast parallel downloads:
         // - DisableSandbox (uncommenting stock #DisableSandbox)
         // - Comment out DownloadUser = alpm
@@ -508,15 +540,16 @@ final class LinuxInstaller {
         LinuxDesktop.Resolution res = LinuxDesktop.resolution(c);
         int dpi = LinuxScale.dpi(c, res);
         LinuxScale.writeHostConfigs(root, dpi);
-        writeDesktopSeeds(root, env);
+        writeDesktopSeeds(root, env, res);
         AndroidStorageMount.writeGuestBookmarks(root);
 
         writeSessionScript(new File(localBin, "rootspace-linux-session"), env,
                 res, LinuxDesktop.useVulkanZink(c), LinuxDesktop.fpsCap(c), dpi,
-                true);
+                true, LinuxDesktop.waylandHost(c), LinuxGpuConfig.virglEnabled(c));
     }
 
-    private static void writeDesktopSeeds(File root, LinuxDesktop.Environment env) throws IOException {
+    private static void writeDesktopSeeds(File root, LinuxDesktop.Environment env,
+                                          LinuxDesktop.Resolution res) throws IOException {
         File localBin = new File(root, "usr/local/bin");
         localBin.mkdirs();
         File desktopScript = new File(localBin, "rootspace-desktop");
@@ -542,6 +575,59 @@ final class LinuxInstaller {
                 if (!stub.exists()) {
                     writeIfChanged(stub, "[Desktop Entry]\nHidden=true\n");
                 }
+            }
+        } else if (env == LinuxDesktop.Environment.SWAY) {
+            File swayDir = new File(root, "root/.config/sway");
+            File swayConf = new File(swayDir, "config");
+            if (!swayConf.exists()) {
+                swayDir.mkdirs();
+                writeIfChanged(swayConf,
+                        "set $mod Mod4\n"
+                        + "set $term foot\n"
+                        + "set $menu wofi --show drun\n"
+                        + "output * resolution " + res.width + "x" + res.height + "\n"
+                        + "output * bg #1e2430 solid_color\n"
+                        + "default_border pixel 2\n"
+                        + "gaps inner 4\n"
+                        + "floating_modifier $mod normal\n"
+                        + "bindsym $mod+Return exec $term\n"
+                        + "bindsym $mod+q exec $term\n"
+                        + "bindsym $mod+d exec $menu\n"
+                        + "bindsym $mod+r exec $menu\n"
+                        + "bindsym $mod+Shift+q kill\n"
+                        + "bindsym $mod+c kill\n"
+                        + "bindsym $mod+Shift+c reload\n"
+                        + "bindsym $mod+Shift+e exit\n"
+                        + "bindsym $mod+f fullscreen\n"
+                        + "bindsym $mod+Shift+space floating toggle\n"
+                        + "bindsym $mod+Left focus left\n"
+                        + "bindsym $mod+Down focus down\n"
+                        + "bindsym $mod+Up focus up\n"
+                        + "bindsym $mod+Right focus right\n"
+                        + "bindsym $mod+Shift+Left move left\n"
+                        + "bindsym $mod+Shift+Down move down\n"
+                        + "bindsym $mod+Shift+Up move up\n"
+                        + "bindsym $mod+Shift+Right move right\n"
+                        + "bindsym $mod+1 workspace number 1\n"
+                        + "bindsym $mod+2 workspace number 2\n"
+                        + "bindsym $mod+3 workspace number 3\n"
+                        + "bindsym $mod+4 workspace number 4\n"
+                        + "bindsym $mod+5 workspace number 5\n"
+                        + "bindsym $mod+Shift+1 move container to workspace number 1\n"
+                        + "bindsym $mod+Shift+2 move container to workspace number 2\n"
+                        + "bindsym $mod+Shift+3 move container to workspace number 3\n"
+                        + "bindsym $mod+Shift+4 move container to workspace number 4\n"
+                        + "bindsym $mod+Shift+5 move container to workspace number 5\n"
+                        + "bar {\n"
+                        + "  position top\n"
+                        + "  status_command while date +'%Y-%m-%d %H:%M:%S'; do sleep 1; done\n"
+                        + "  colors {\n"
+                        + "    statusline #e6edf3\n"
+                        + "    background #161b22\n"
+                        + "    inactive_workspace #161b22 #161b22 #8b949e\n"
+                        + "    focused_workspace #388bfd #1f6feb #ffffff\n"
+                        + "  }\n"
+                        + "}\n");
             }
         } else if (env == LinuxDesktop.Environment.HYPRLAND) {
             File hyprDir = new File(root, "root/.config/hypr");
@@ -665,12 +751,150 @@ final class LinuxInstaller {
         Files.write(mirrorlist.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Shared shell block that creates/prepares the configured desktop user account. */
+    private static String ensureUserBlock() {
+        return "if [ -f /var/lib/rootspace/newuser ]; then\n"
+                + "  IFS=: read -r _U _P < /var/lib/rootspace/newuser\n"
+                + "  id \"$_U\" >/dev/null 2>&1 || useradd -m -s /bin/bash \"$_U\"\n"
+                + "  if printf '%s:%s\\n' \"$_U\" \"$_P\" | chpasswd; then\n"
+                + "    mkdir -p /etc/sudoers.d; echo \"$_U ALL=(ALL:ALL) ALL\" > /etc/sudoers.d/rootspace\n"
+                + "    printf %s \"$_U\" > /var/lib/rootspace/user; rm -f /var/lib/rootspace/newuser\n"
+                + "  fi\n"
+                + "  unset _P\n"
+                + "fi\n"
+                + "_U=$(cat /var/lib/rootspace/user 2>/dev/null)\n";
+    }
+
+    /**
+     * Experimental: runs the desktop on rootspace-wlhost instead of Xvfb (docs/wayland-host.md).
+     * Falls through to the Xvfb path when the host is missing or does not start.
+     */
+    private static String waylandBlock(LinuxDesktop.Environment env, LinuxDesktop.Resolution res,
+                                       int fps, int dpi) {
+        boolean xfce = env == LinuxDesktop.Environment.XFCE;
+        if (!xfce && env != LinuxDesktop.Environment.SWAY) return "";
+        String neededPkgs = xfce ? "xorg-xwayland wayland libxkbcommon xkeyboard-config"
+                : "wayland libxkbcommon xkeyboard-config";
+        String checkCmd = xfce ? "command -v Xwayland >/dev/null 2>&1"
+                : "[ -d /usr/share/X11/xkb ]";
+        String start = xfce
+                ? "  rm -f /tmp/.X0-lock /tmp/.X11-unix/X0\n"
+                + "  WAYLAND_DISPLAY=wayland-rootspace Xwayland :0 -shm -geometry " + res.width + "x" + res.height
+                + " -dpi " + dpi + " -ac -nolisten tcp -noreset 2>>/run/rootspace/wlhost.log &\n"
+                + "  X_PID=$!\n"
+                + "  for _ in $(seq 1 300); do [ -S /tmp/.X11-unix/X0 ] && break; kill -0 $X_PID 2>/dev/null || break; sleep 0.01; done\n"
+                + "  [ -S /tmp/.X11-unix/X0 ] && kill -0 $X_PID 2>/dev/null && WL_OK=1\n"
+                : "  WL_OK=1\n";
+        String userEnv = xfce
+                ? "DISPLAY=:0 HOME=$_H XDG_RUNTIME_DIR=/tmp/runtime-user PULSE_SERVER=unix:/tmp/pulse-native"
+                : "WAYLAND_DISPLAY=/tmp/runtime-0/wayland-rootspace WLR_BACKENDS=wayland WLR_RENDERER=pixman "
+                + "XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway HOME=$_H XDG_RUNTIME_DIR=/tmp/runtime-user "
+                + "PULSE_SERVER=unix:/tmp/pulse-native";
+        String userCmd = xfce ? "dbus-run-session startxfce4" : "dbus-run-session sway";
+        String rootCmd = xfce
+                ? "    dbus-run-session startxfce4\n"
+                : "    unset DISPLAY\n"
+                + "    WAYLAND_DISPLAY=wayland-rootspace WLR_BACKENDS=wayland WLR_RENDERER=pixman "
+                + "XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway dbus-run-session sway\n";
+        String preDesktop = xfce
+                ? "    (command -v xrdb >/dev/null 2>&1 && [ -f /root/.Xresources ] && xrdb -merge /root/.Xresources) &\n"
+                + "    [ -x /usr/local/bin/rootspace-clipboard ] && { /usr/local/bin/rootspace-clipboard & CLIP_PID=$!; }\n"
+                : "";
+        String fpsArg = fps > 0 ? " --fps " + fps : " --fps \"${ROOTSPACE_DISPLAY_HZ:-60}\"";
+        return "if [ -x /usr/local/bin/rootspace-wlhost ]; then\n"
+                + "  if ! " + checkCmd + "; then\n"
+                + "    rm -f /var/lib/pacman/db.lck\n"
+                + "    pacman -S --noconfirm --needed " + neededPkgs + " || true\n"
+                + "  fi\n"
+                + "  mkdir -p \"$XDG_RUNTIME_DIR\"\n"
+                + "  chmod 0755 \"$XDG_RUNTIME_DIR\" 2>/dev/null || true\n"
+                + "  rm -f \"$XDG_RUNTIME_DIR/wayland-rootspace\" \"$XDG_RUNTIME_DIR/wayland-rootspace.lock\" /run/rootspace/wlhost.log\n"
+                + "  /usr/local/bin/rootspace-wlhost --fb /run/rootspace/fb0.raw --input-socket /run/rootspace/input.sock"
+                + fpsArg + " 2>/run/rootspace/wlhost.log &\n"
+                + "  WL_PID=$!\n"
+                + "  X_PID=\n"
+                + "  CLIP_PID=\n"
+                + "  WL_OK=\n"
+                + "  for _ in $(seq 1 300); do [ -S \"$XDG_RUNTIME_DIR/wayland-rootspace\" ] && break; kill -0 $WL_PID 2>/dev/null || break; sleep 0.01; done\n"
+                + "  if [ -S \"$XDG_RUNTIME_DIR/wayland-rootspace\" ] && kill -0 $WL_PID 2>/dev/null; then\n"
+                + "    chmod 0666 \"$XDG_RUNTIME_DIR/wayland-rootspace\" 2>/dev/null || true\n"
+                + start
+                + "  fi\n"
+                + "  if [ -n \"$WL_OK\" ]; then\n"
+                + "    echo \"TIMING: Wayland host ready after ${SECONDS}s\"\n"
+                + LinuxServices.script()
+                + "    wl_cleanup() {\n"
+                + "      [ -n \"${CLIP_PID:-}\" ] && kill \"$CLIP_PID\" 2>/dev/null || true\n"
+                + "      [ -n \"${X_PID:-}\" ] && kill \"$X_PID\" 2>/dev/null || true\n"
+                + "      [ -n \"${WL_PID:-}\" ] && kill \"$WL_PID\" 2>/dev/null || true\n"
+                + "      stop_console\n"
+                + "    }\n"
+                + "    trap wl_cleanup EXIT\n"
+                + "    stop_console\n"
+                + preDesktop
+                + "    echo \"TIMING: launching desktop on the Wayland host after ${SECONDS}s\"\n"
+                + "    set +e\n"
+                + ensureUserBlock()
+                + "    if [ -n \"$_U\" ] && id \"$_U\" >/dev/null 2>&1; then\n"
+                + "      _H=/home/$_U; mkdir -p \"$_H/.config\" /tmp/runtime-user; chmod 700 /tmp/runtime-user\n"
+                + "      if [ ! -f \"$_H/.rootspace_seeded\" ]; then\n"
+                + "        cp -rn /root/.config/. \"$_H/.config/\" 2>/dev/null || true\n"
+                + "        chown -R \"$_U\" \"$_H/.config\" /tmp/runtime-user 2>/dev/null || true\n"
+                + "        touch \"$_H/.rootspace_seeded\"\n"
+                + "      fi\n"
+                + (xfce ? "" : "      if [ -f /root/.config/sway/config ] && [ ! -f \"$_H/.config/sway/config\" ]; then\n"
+                + "        mkdir -p \"$_H/.config/sway\" && cp /root/.config/sway/config \"$_H/.config/sway/config\"\n"
+                + "        chown -R \"$_U\" \"$_H/.config/sway\" 2>/dev/null || true\n"
+                + "      fi\n"
+                + "      if [ -f \"$_H/.config/sway/config\" ]; then\n"
+                + "        if grep -q '^output \\* resolution ' \"$_H/.config/sway/config\"; then\n"
+                + "          sed -i 's/^output \\* resolution .*/output * resolution " + res.width + "x" + res.height + "/' \"$_H/.config/sway/config\"\n"
+                + "        else\n"
+                + "          printf '\\noutput * resolution " + res.width + "x" + res.height + "\\n' >> \"$_H/.config/sway/config\"\n"
+                + "        fi\n"
+                + "        chown \"$_U\" \"$_H/.config/sway/config\" 2>/dev/null || true\n"
+                + "      fi\n")
+                + "      mkdir -p \"$_H/.config/gtk-3.0\" && (grep -q \"file:///mnt/android\" \"$_H/.config/gtk-3.0/bookmarks\" 2>/dev/null || echo \"file:///mnt/android Android%20(A:)\" >> \"$_H/.config/gtk-3.0/bookmarks\")\n"
+                + "      mkdir -p \"$_H/.config/pulse\"\n"
+                + "      printf 'default-server = unix:/tmp/pulse-native\\nautospawn = no\\n' > \"$_H/.config/pulse/client.conf\"\n"
+                + "      chown \"$_U\" /tmp/runtime-user \"$_H/.config/pulse/client.conf\" 2>/dev/null || true\n"
+                + "      if [ -s /run/rootspace/hibernate.apps ]; then\n"
+                + "        ( sleep 3; while IFS= read -r _APP; do [ -n \"$_APP\" ] && command -v \"$_APP\" >/dev/null 2>&1 && su \"$_U\" -c \"" + userEnv + " nohup '$_APP' >/dev/null 2>&1 &\"; done < /run/rootspace/hibernate.apps; rm -f /run/rootspace/hibernate.apps /run/rootspace/hibernate.flag ) &\n"
+                + "      fi\n"
+                + "      su \"$_U\" -c \"" + userEnv + " " + userCmd + "\" || {\n"
+                + rootCmd
+                + "      }\n"
+                + "    else\n"
+                + "      if [ -s /run/rootspace/hibernate.apps ]; then\n"
+                + "        ( sleep 3; while IFS= read -r _APP; do [ -n \"$_APP\" ] && command -v \"$_APP\" >/dev/null 2>&1 && " + (xfce ? "DISPLAY=:0" : "WAYLAND_DISPLAY=wayland-rootspace") + " nohup \"$_APP\" >/dev/null 2>&1 & done < /run/rootspace/hibernate.apps; rm -f /run/rootspace/hibernate.apps /run/rootspace/hibernate.flag ) &\n"
+                + "      fi\n"
+                + rootCmd
+                + "    fi\n"
+                + "    RC=$?\n"
+                + "    set -e\n"
+                + "    [ -f /run/rootspace/power ] && exit 0\n"
+                + "    if [ -s /run/rootspace/wlhost.log ]; then echo \"=== wlhost log ===\"; tail -n 20 /run/rootspace/wlhost.log; fi\n"
+                + "    exit $RC\n"
+                + "  fi\n"
+                + "  echo \"Wayland host did not start; using Xvfb\"\n"
+                + "  [ -s /run/rootspace/wlhost.log ] && cat /run/rootspace/wlhost.log\n"
+                + "  [ -n \"${X_PID:-}\" ] && kill \"$X_PID\" 2>/dev/null || true; [ -n \"${WL_PID:-}\" ] && kill \"$WL_PID\" 2>/dev/null || true\n"
+                + "fi\n";
+    }
+
     static void writeSessionScript(File script, LinuxDesktop.Environment env,
                                    LinuxDesktop.Resolution res, boolean vulkanZink, int fps,
-                                   int dpi, boolean nativeBoot) throws IOException {
+                                   int dpi, boolean nativeBoot, boolean waylandHost) throws IOException {
+        writeSessionScript(script, env, res, vulkanZink, fps, dpi, nativeBoot, waylandHost, false);
+    }
+
+    static void writeSessionScript(File script, LinuxDesktop.Environment env,
+                                   LinuxDesktop.Resolution res, boolean vulkanZink, int fps,
+                                   int dpi, boolean nativeBoot, boolean waylandHost,
+                                   boolean virgl3d) throws IOException {
         // Only enable Zink when a real hardware Vulkan ICD is present (never lavapipe/swrast,
         // which would stack OpenGL -> Zink -> lavapipe -> CPU double emulation).
-        String gpuEnv = LinuxGpuConfig.sessionEnvSnippet(vulkanZink);
+        String gpuEnv = LinuxGpuConfig.sessionEnvSnippet(vulkanZink, virgl3d);
 
         String extraEnsure = env == LinuxDesktop.Environment.HYPRLAND
                 ? "if ! command -v cage >/dev/null 2>&1; then\n"
@@ -678,7 +902,13 @@ final class LinuxInstaller {
                 + "  rm -f /var/lib/pacman/db.lck\n"
                 + "  pacman -S --noconfirm --needed cage || true\n"
                 + "fi\n"
-                : "";
+                : (env == LinuxDesktop.Environment.SWAY
+                ? "if ! command -v swaybg >/dev/null 2>&1; then\n"
+                + "  echo \"[2/3] Installing swaybg (wallpaper daemon for Sway)...\"\n"
+                + "  rm -f /var/lib/pacman/db.lck\n"
+                + "  pacman -S --noconfirm --needed swaybg || true\n"
+                + "fi\n"
+                : "");
 
         String content = "#!/bin/bash\n"
                 + "# SPDX-License-Identifier: GPL-3.0-or-later\n"
@@ -774,6 +1004,7 @@ final class LinuxInstaller {
                 + "echo \"TIMING: packages ready after ${SECONDS}s\"\n"
                 + extraEnsure
                 + "\n"
+                + (waylandHost ? waylandBlock(env, res, fps, dpi) : "")
                 + "if ! command -v Xvfb >/dev/null 2>&1; then\n"
                 + "  echo \"ERROR: Xvfb missing; check internet connection and retry.\"\n"
                 + "  sleep 60\n"
@@ -893,6 +1124,7 @@ final class LinuxInstaller {
                 + "    chown -R \"$_U\" \"$_H/.config\" /tmp/runtime-user 2>/dev/null || true\n"
                 + "    touch \"$_H/.rootspace_seeded\"\n"
                 + "  fi\n"
+                + "  mkdir -p \"$_H/.config/gtk-3.0\" && (grep -q \"file:///mnt/android\" \"$_H/.config/gtk-3.0/bookmarks\" 2>/dev/null || echo \"file:///mnt/android Android%20(A:)\" >> \"$_H/.config/gtk-3.0/bookmarks\")\n"
                 + "  mkdir -p \"$_H/.config/pulse\"\n"
                 + "  printf 'default-server = unix:/tmp/pulse-native\\nautospawn = no\\n' > \"$_H/.config/pulse/client.conf\"\n"
                 + "  chown \"$_U\" /tmp/runtime-user \"$_H/.config/pulse/client.conf\" 2>/dev/null || true\n"

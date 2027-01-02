@@ -61,6 +61,7 @@
         android:label="Rootspace"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:resizeableActivity="true"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="true"
         android:theme="@style/Panel">
@@ -69,7 +70,8 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
-            android:screenOrientation="portrait"
+            android:screenOrientation="unspecified"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation"
             android:theme="@style/Theme.Rootspace">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -110,12 +112,14 @@
             android:label="@string/settings_title"
             android:theme="@style/Theme.Rootspace"
             android:taskAffinity="dev.irulune.rootspace.settings"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="unspecified"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:theme="@style/Theme.Rootspace"
-            android:screenOrientation="portrait" />
+            android:screenOrientation="unspecified"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation" />
         <provider
             android:name=".WatchSettings"
             android:authorities="dev.irulune.rootspace.watchsettings"

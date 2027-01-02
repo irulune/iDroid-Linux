@@ -37,6 +37,14 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q ninja-build gcc-aarch64-linux-gnu zip make python3
+          # arm64 libraries for rootspace-wlhost come from Ubuntu's ports mirror.
+          . /etc/os-release
+          sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/arm64.sources >/dev/null
+          sudo dpkg --add-architecture arm64
+          sudo apt-get update -q
+          sudo apt-get install -y -q libwayland-bin wayland-protocols pkg-config libwayland-dev:arm64 libxkbcommon-dev:arm64
 
       - name: Setup Android SDK & NDK
         run: |

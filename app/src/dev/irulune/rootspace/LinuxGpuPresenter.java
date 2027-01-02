@@ -96,6 +96,10 @@ final class LinuxGpuPresenter {
     private int texHeight;
     private boolean textureAllocated;
     private int lastLinear = -1;
+    private int cachedSurfW;
+    private int cachedSurfH;
+    private int lastDstL = -1, lastDstT = -1, lastDstW = -1, lastDstH = -1, lastQ = -1;
+    private Thread currentOwner;
     private String rendererName = "";
 
     LinuxGpuPresenter() {
@@ -166,7 +170,7 @@ final class LinuxGpuPresenter {
             if (!ensureReadyLocked(surface)) return false;
             boolean ok = false;
             try {
-                if (!makeCurrentLocked()) {
+                if (!ensureCurrentLocked()) {
                     recordFailureLocked("eglMakeCurrent failed", EGL14.eglGetError());
                     return false;
                 }
@@ -185,7 +189,7 @@ final class LinuxGpuPresenter {
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) disabled = true;
                 return false;
             } finally {
-                unbindCurrentLocked();
+                if (currentOwner == Thread.currentThread()) unbindCurrentLocked();
             }
             return ok;
         }
@@ -209,7 +213,7 @@ final class LinuxGpuPresenter {
                 return false;
             }
             try {
-                if (!makeCurrentLocked()) {
+                if (!ensureCurrentLocked()) {
                     recordFailureLocked("eglMakeCurrent failed on redraw", EGL14.eglGetError());
                     return false;
                 }
@@ -219,7 +223,7 @@ final class LinuxGpuPresenter {
                 releaseLocked();
                 return false;
             } finally {
-                unbindCurrentLocked();
+                if (currentOwner == Thread.currentThread()) unbindCurrentLocked();
             }
         }
     }
@@ -374,7 +378,6 @@ final class LinuxGpuPresenter {
 
     private boolean uploadRowsLocked(int width, int height, ByteBuffer pixels, int first, int rows) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId);
-        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
         final int rowBytes = width * 4;
         ByteBuffer view = pixels.duplicate();
         if (!textureAllocated || texWidth != width || texHeight != height) {
@@ -399,13 +402,19 @@ final class LinuxGpuPresenter {
     }
 
     private boolean drawAndSwapLocked(int dstLeft, int dstTop, int dstWidth, int dstHeight, int quarterTurns) {
-        if (!EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_WIDTH, surfaceSize, 0)
-                || !EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, surfaceSize, 1)) {
-            recordFailureLocked("eglQuerySurface failed", EGL14.eglGetError());
-            return false;
+        if (cachedSurfW <= 0 || cachedSurfH <= 0 || lastDstL != dstLeft || lastDstT != dstTop
+                || lastDstW != dstWidth || lastDstH != dstHeight || lastQ != (quarterTurns & 3)) {
+            if (!EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_WIDTH, surfaceSize, 0)
+                    || !EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, surfaceSize, 1)) {
+                recordFailureLocked("eglQuerySurface failed", EGL14.eglGetError());
+                return false;
+            }
+            cachedSurfW = surfaceSize[0];
+            cachedSurfH = surfaceSize[1];
+            lastDstL = dstLeft; lastDstT = dstTop; lastDstW = dstWidth; lastDstH = dstHeight; lastQ = quarterTurns & 3;
         }
-        final int surfW = surfaceSize[0];
-        final int surfH = surfaceSize[1];
+        final int surfW = cachedSurfW;
+        final int surfH = cachedSurfH;
         if (surfW <= 0 || surfH <= 0) return false;
 
         final int glY = surfH - (dstTop + dstHeight);
@@ -456,11 +465,24 @@ final class LinuxGpuPresenter {
         return true;
     }
 
+    private boolean ensureCurrentLocked() {
+        Thread me = Thread.currentThread();
+        if (currentOwner == me) {
+            return true;
+        }
+        boolean ok = makeCurrentLocked();
+        if (ok) currentOwner = me;
+        return ok;
+    }
+
     private boolean makeCurrentLocked() {
-        return EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
+        boolean ok = EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
+        if (ok) currentOwner = Thread.currentThread();
+        return ok;
     }
 
     private void unbindCurrentLocked() {
+        currentOwner = null;
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
         }
@@ -502,6 +524,10 @@ final class LinuxGpuPresenter {
         texWidth = 0;
         texHeight = 0;
         lastLinear = -1;
+        cachedSurfW = 0;
+        cachedSurfH = 0;
+        lastDstL = -1; lastDstT = -1; lastDstW = -1; lastDstH = -1; lastQ = -1;
+        currentOwner = null;
 
         if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(eglDisplay, eglSurface);
